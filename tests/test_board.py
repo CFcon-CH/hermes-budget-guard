@@ -2,13 +2,14 @@ import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from budget_guard.config import load
-from budget_guard.states import Reading
+from budget_guard.states import Reading, Window
 
 
 class FixtureBoard:
@@ -187,8 +188,103 @@ class BoardTests(unittest.TestCase):
             with conn:
                 conn.execute("UPDATE tasks SET status = 'running'")
             board.apply(self.config, {'codex': Reading('critical')})
-            self.assertEqual(['running'], [r[0] for r in conn.execute('SELECT status FROM tasks')])
-            with conn:
-                conn.execute('DELETE FROM tasks')
             board.apply(self.config, {'codex': Reading('critical')})
+            self.assertEqual(['running', 'triage'], [r[0] for r in conn.execute('SELECT status FROM tasks ORDER BY id')])
+            with conn:
+                conn.execute("DELETE FROM tasks WHERE status = 'triage'")
+            board.apply(self.config, {'codex': Reading('exhausted')})
+            board.apply(self.config, {'codex': Reading('ok')})
+            self.assertEqual(['running', 'archived'], [r[0] for r in conn.execute('SELECT status FROM tasks ORDER BY id')])
+            self.assertEqual(('ok', 5), tuple(conn.execute('SELECT state, episode FROM budget_guard_notices').fetchone()))
+
+    def test_alternating_fresh_and_stale_cache_keeps_one_episode(self):
+        from budget_guard.kanban import Board
+        from budget_guard.usage import Usage
+
+        core = Mock()
+        now = datetime.now(UTC)
+        core.cached_account_usage.return_value = SimpleNamespace(
+            available=True, fetched_at=now, source='fixture', raw=None,
+            windows=[SimpleNamespace(label='Weekly', scope='account', used_percent=95, reset_at=None)])
+        core.snapshot_is_stale.side_effect = [False, True, False, True, False]
+        with self.connect(None) as conn:
+            board = Board(FixtureBoard(), conn, 'test')
+            for expected in ('critical', 'unknown', 'critical', 'unknown', 'critical'):
+                # Restart the adapter to prove the episode is stable across processes.
+                readings = Usage(self.config, cache=lambda: core).evaluate(now)
+                self.assertEqual(expected, readings['codex'].state)
+                board.apply(self.config, readings)
             self.assertEqual(['triage'], [r[0] for r in conn.execute('SELECT status FROM tasks')])
+            row = conn.execute("SELECT state, episode FROM budget_guard_notices WHERE runtime = 'codex'").fetchone()
+            self.assertEqual(('critical', 1), tuple(row))
+
+    def test_worker_uses_only_fresh_readings_from_selected_board(self):
+        from budget_guard.hooks import Guard
+        from budget_guard.kanban import Board
+        from budget_guard.usage import Usage
+
+        core = Mock()
+        core.cached_account_usage.return_value = None
+        worker = Usage(self.config, cache=lambda: core)
+        now = datetime.now(UTC)
+        window = Window('Weekly', 'account', 95, now + timedelta(hours=1), 'critical', False)
+        readings = {'codex': Reading('critical', 'openai-codex', now, windows=(window,)), 'local': Reading('ok')}
+        other = self.path.with_name('other.db')
+        native = SimpleNamespace(kanban_db_path=lambda board: other if board == 'other' else self.path)
+        with (self.connect(None) as conn,
+              patch.dict('sys.modules', {'hermes_cli': SimpleNamespace(kanban_db=native)})):
+            board = Board(FixtureBoard(), conn, 'test')
+            board.apply(self.config, readings)
+            hook = Guard(self.config, worker).pre_tool_call
+
+            def create(**kwargs):
+                return hook(tool_name='kanban_create', args={'assignee': 'builder-a', **kwargs})['args']
+
+            self.assertEqual('local-a', create()['assignee'])
+            self.assertIn('critical, weekly, reset ', create()['body'])
+            core.cached_account_usage.assert_not_called()
+            self.assertNotIn('assignee', create(board='other'))
+            self.assertFalse(other.exists())
+            board.apply(self.config, {'codex': Reading('critical', 'openai-codex', now - timedelta(seconds=901),
+                                                      windows=(window,))})
+            self.assertNotIn('assignee', create())
+            board.apply(self.config, readings)
+            with conn:
+                conn.execute('UPDATE budget_guard_readings SET evaluated_at = ?', (now.timestamp() - 901,))
+            self.assertNotIn('assignee', create())
+            # A fresh board observation of a cache gap must not reuse an old routing decision.
+            board.apply(self.config, readings | {'codex': Reading('unknown', 'openai-codex', cache_gap=True)})
+            core.cached_account_usage.return_value = SimpleNamespace(
+                available=True, fetched_at=now, source='fixture', raw=None, windows=[window])
+            core.snapshot_is_stale.return_value = False
+            self.assertNotIn('assignee', create())
+        core.refresh_account_usage_async.assert_not_called()
+
+    def test_older_tick_cannot_replace_current_board_evaluation(self):
+        from budget_guard.kanban import Board
+
+        now = datetime.now(UTC)
+        with self.connect(None) as conn:
+            board = Board(FixtureBoard(), conn, 'test')
+            board.apply(self.config, {'codex': Reading('critical')}, now)
+            board.apply(self.config, {'codex': Reading('ok')}, now - timedelta(seconds=1))
+            row = conn.execute('SELECT state, episode FROM budget_guard_notices').fetchone()
+            self.assertEqual(('critical', 1), tuple(row))
+            self.assertEqual(now.timestamp(), conn.execute('SELECT evaluated_at FROM budget_guard_readings').fetchone()[0])
+
+    def test_unavailable_board_read_does_not_initialize_or_wait_for_writer(self):
+        from budget_guard.kanban import Board, read_board_readings
+
+        now = datetime.now(UTC)
+        native = SimpleNamespace(kanban_db_path=lambda board: self.path)
+        with (self.connect(None) as conn,
+              patch.dict('sys.modules', {'hermes_cli': SimpleNamespace(kanban_db=native)})):
+            self.assertEqual({}, read_board_readings('test', self.config, now))
+            board = Board(FixtureBoard(), conn, 'test')
+            board.apply(self.config, {'codex': Reading('critical', 'openai-codex')}, now)
+            with conn:
+                conn.execute('BEGIN EXCLUSIVE')
+                self.assertEqual({}, read_board_readings('test', self.config, now))
+            self.assertEqual('critical', read_board_readings('test', self.config, now)['codex'].state)
+            other_provider = load({'providers': {'codex': 'other'}}.get)
+            self.assertEqual({}, read_board_readings('test', other_provider, now))

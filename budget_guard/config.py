@@ -97,6 +97,10 @@ class Config:
     def __getitem__(self, key):
         return self.values[key]
 
+    @property
+    def runtimes(self):
+        return set(self['profiles'].values()) | self['advisor_reroute'].keys()
+
     def protected(self, profile):
         return profile == self['hub_profile'] or profile in self['reserved_profiles']
 

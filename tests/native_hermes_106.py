@@ -100,8 +100,16 @@ def delegation_probe(official):
     print('Advanced Delegation model_map: schema uses option; enum contains the two fixture values.')
 
 
-def kanban_probe():
+def pre(name, args):
     from agent.tool_executor import _pre_tool_block, _ToolCallRef
+
+    blocked, rewritten = _pre_tool_block(SimpleNamespace(session_id='probe'),
+                                         _ToolCallRef(name, args, 'probe', 'call', []))
+    assert blocked is None
+    return rewritten
+
+
+def kanban_probe():
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as db
     from hermes_cli import plugins
@@ -120,12 +128,6 @@ def kanban_probe():
     assert status['runtimes']['claude']['state'] == 'watch', status
     assert status['runtimes']['claude']['profiles']['advisor-a'] == 'critical', status
     assert status['runtimes']['local']['state'] == 'ok', status
-
-    def pre(name, args):
-        blocked, rewritten = _pre_tool_block(SimpleNamespace(session_id='probe'),
-                                             _ToolCallRef(name, args, 'probe', 'call', []))
-        assert blocked is None
-        return rewritten
 
     args = {'title': 'Fixture create', 'body': 'Probe', 'assignee': 'builder-a', 'board': BOARD}
     rewritten = pre('kanban_create', args)
@@ -191,20 +193,32 @@ def main():
         home = isolate(fixture)
         assert (home / 'config.yaml').is_file()
         from agent import account_usage_cache as cache
+        from hermes_cli import kanban_db, plugins
 
+        # Exercise the worker's inherited DB path as well as board slug resolution.
+        os.environ['HERMES_KANBAN_DB'] = str(kanban_db.kanban_db_path(BOARD))
         assert all(cache.cached_account_usage(p) is None for p in PROVIDERS)
-        print('Fresh process, same fixture profile: both cache slots empty.', flush=True)
+        plugins.discover_plugins()
+        with patch.object(cache, 'refresh_account_usage_async', side_effect=AssertionError('Worker refreshed')) as fetch:
+            create = pre('kanban_create', {'assignee': 'builder-a', 'body': 'Worker fixture'})
+            assert create['assignee'] == 'builder-b' and 'weekly' in create['body'], create
+            advisor = pre('delegate_task', {'tasks': [{'goal': 'Fixture', 'option': 'advisor-a'}]})
+            assert advisor['tasks'][0]['option'] == 'advisor-b', advisor
+            fetch.assert_not_called()
+        assert all(cache.cached_account_usage(p) is None for p in PROVIDERS)
+        print('Fresh worker: both cache slots empty; native create and model-scoped advisor routed from board.',
+              flush=True)
         return
     with TemporaryDirectory(prefix='m0-', dir=scratch) as path:
         root = Path(path)
         home, stage = install_fixture(root)
         usage_probe(home)
+        kanban_probe()
         child = [sys.executable, '-B', str(Path(__file__).resolve()), '--hermes-src', str(source),
                  '--cache-child', str(root)]
         if args.site_packages:
             child.extend(('--site-packages', str(args.site_packages.resolve())))
         subprocess.run(child, check=True, timeout=30)
-        kanban_probe()
         if args.official_plugins:
             delegation_probe(args.official_plugins.resolve())
         from hermes_cli.plugins_cmd_catalog import cmd_validate

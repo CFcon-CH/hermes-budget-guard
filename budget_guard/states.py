@@ -52,6 +52,7 @@ class Reading:
     stale: bool = False
     windows: tuple[Window, ...] = ()
     warnings: tuple[str, ...] = ()
+    cache_gap: bool = False
 
     def relevant(self, model=''):
         return tuple(w for w in self.windows if w.scope == 'account' or (model and w.model == model))
@@ -145,8 +146,8 @@ def evaluate_snapshot(runtime, provider, snapshot, stale, config, now, history=N
     if not provider:
         return Reading('unknown', warnings=('No usage provider configured.',))
     if snapshot is None:
-        return Reading('unknown', provider, warnings=('No cached usage snapshot.',))
+        return Reading('unknown', provider, warnings=('No cached usage snapshot.',), cache_gap=True)
     if stale or not snapshot.available:
         warning = 'Stale usage snapshot.' if stale else 'Usage snapshot unavailable.'
-        return Reading('unknown', provider, utc(snapshot.fetched_at), stale, warnings=(warning,))
+        return Reading('unknown', provider, utc(snapshot.fetched_at), stale, warnings=(warning,), cache_gap=True)
     return _known_reading(provider, snapshot, config, now, {} if history is None else history)
