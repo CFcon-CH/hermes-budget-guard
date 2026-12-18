@@ -1,0 +1,24 @@
+name: hermes-budget-guard
+version: 0.1.0
+manifest_version: 2
+requires_hermes: ">=1.0.6"
+description: Watch cached subscription usage and reroute new Kanban build work before it starts.
+license: MIT
+provides_hooks: [pre_tool_call, on_kanban_dispatch_tick]
+provides_tools: [budget_status]
+config_schema:
+  profiles: {type: dict, default: {}, description: Profile IDs mapped to runtimes.}
+  providers: {type: dict, default: {codex: openai-codex}, description: Hermes usage provider slugs.}
+  fallback: {type: dict, default: {}, description: Ordered fallback profile IDs by runtime.}
+  thresholds: {type: dict, default: {watch: 60, warn: 75, critical: 90, exhausted: 100}, description: Consumed percent thresholds.}
+  window_lengths: {type: dict, default: {session: 18000, current session: 18000, weekly: 604800, current week: 604800, week: 604800}, description: Forecast window lengths in seconds.}
+  hub_profile: {type: string, default: default, description: Profile that receives board notices and is never rerouted.}
+  reserved_profiles: {type: list, default: [], description: Profile IDs excluded from rerouting.}
+  advisor_parameter: {type: string, default: option, description: Delegation task option parameter.}
+  advisor_reroute: {type: dict, default: {}, description: Advisor source and replacement values by runtime.}
+  refresh_min_seconds: {type: integer, default: 300, description: Minimum interval between attempted refreshes per provider.}
+  evaluate_every_seconds: {type: integer, default: 60, description: Minimum interval between evaluations per board.}
+  hysteresis_percent: {type: number, default: 2, description: Percentage points required to fall below a threshold.}
+  enabled_boards: {type: list, default: [], description: Board slugs to manage; empty means all.}
+  notice_title: {type: string, default: 'Budget: {runtime} {state}, {left} % {window} left, reset {reset_local}', description: Notice title template.}
+  profile_models: {type: dict, default: {}, description: Profile or advisor option mapped to a model family.}

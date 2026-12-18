@@ -1,0 +1,8 @@
+[run]
+branch = True
+source = budget_guard
+relative_files = True
+
+[report]
+fail_under = 100
+show_missing = True
