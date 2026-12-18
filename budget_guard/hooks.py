@@ -5,8 +5,17 @@ from datetime import UTC, datetime
 from threading import Lock
 from time import monotonic
 
-from .kanban import board_slug, open_board, read_board_readings
-from .routing import MARK, assignment_note, choose_target, rewrite_advisors
+from .errors import is_host_shutdown
+from .kanban import board_slug, open_board, read_board_readings, read_parent_assignees
+from .routing import (
+    MARK,
+    REVIEW_NOTE,
+    assignment_note,
+    choose_target,
+    is_review,
+    rewrite_advisors,
+)
+from .states import forecast_warnings
 
 LOG = logging.getLogger(__name__)
 
@@ -33,31 +42,43 @@ class Guard:
             if self.config.runtimes - readings.keys():
                 readings = self.usage.evaluate(now) | readings
             if tool_name == 'kanban_create':
-                return self._create(args, readings)
+                return self._create(args, readings, board)
             before = args.get('tasks')
             after = rewrite_advisors(before, readings, self.config)
             if before != after:
                 return {'action': 'modify', 'args': {'tasks': after}}
             return None
-        except (Exception, SystemExit):
+        except (Exception, SystemExit) as error:
+            if is_host_shutdown(error):
+                raise
             LOG.warning('Budget guard tool routing unavailable; arguments unchanged.')
             return None
 
-    def _create(self, args, readings):
+    def _create(self, args, readings, board):
         assignee = args.get('assignee')
         if not isinstance(assignee, str):
-            return None
-        profile = assignee.strip().lower()
-        decision = choose_target(profile, readings, self.config)
-        if not decision.target and not decision.warning:
             return None
         body = args.get('body')
         if body is not None and not isinstance(body, str):
             return None  # Let the native schema/handler reject invalid input.
-        note = f'{MARK} {assignment_note(profile, decision)}'
+        parents = args.get('parents') or ()
+        if is_review(args.get('title'), body, bool(parents), self.config):
+            return self._annotate(body, REVIEW_NOTE)
+        profile = assignee.strip().lower()
+        decision = choose_target(profile, readings, self.config,
+                                 parents=read_parent_assignees(board, parents))
+        notes = list(forecast_warnings(decision.reading))
+        if decision.target or decision.warning:
+            notes.insert(0, assignment_note(profile, decision))
+        if not notes:
+            return None
+        return self._annotate(body, '\n'.join(f'{MARK} {note}' for note in notes), decision.target)
+
+    @staticmethod
+    def _annotate(body, note, target=None):
         changes = {'body': f'{body}\n\n{note}' if body else note}
-        if decision.target:
-            changes['assignee'] = decision.target
+        if target:
+            changes['assignee'] = target
         return {'action': 'modify', 'args': changes}
 
     def _claim_tick(self, board, now):
@@ -81,5 +102,7 @@ class Guard:
             readings = self.usage.evaluate(evaluated_at, tick=now)
             with self.board_api(board) as store:
                 store.apply(self.config, readings, evaluated_at)
-        except (Exception, SystemExit):
+        except (Exception, SystemExit) as error:
+            if is_host_shutdown(error):
+                raise
             LOG.warning('Budget guard dispatch evaluation unavailable; Kanban continues.')

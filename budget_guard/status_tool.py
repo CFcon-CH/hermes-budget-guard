@@ -5,6 +5,9 @@ import logging
 from dataclasses import asdict
 from datetime import UTC, datetime
 
+from .errors import is_host_shutdown
+from .states import forecast_warnings
+
 LOG = logging.getLogger(__name__)
 SCHEMA = {'name': 'budget_status', 'description': 'Read current runtime budget states without refreshing usage.',
           'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': False}}
@@ -17,7 +20,8 @@ def _iso(value):
 def _reading_payload(reading, profiles):
     windows = [asdict(window) | {'reset_at': _iso(window.reset_at)} for window in reading.windows]
     return {'state': reading.state, 'provider': reading.provider, 'fetched_at': _iso(reading.fetched_at),
-            'stale': reading.stale, 'windows': windows, 'warnings': reading.warnings, 'profiles': profiles}
+            'stale': reading.stale, 'windows': windows, 'warnings': reading.warnings + forecast_warnings(reading),
+            'profiles': profiles}
 
 
 def status_json(usage, now):
@@ -29,7 +33,9 @@ def status_json(usage, now):
                         for p, r in config['profiles'].items() if r == runtime}
             runtimes[runtime] = _reading_payload(reading, profiles)
         return json.dumps({'evaluated_at': _iso(now), 'runtimes': runtimes, 'warnings': config.warnings})
-    except (Exception, SystemExit):
+    except (Exception, SystemExit) as error:
+        if is_host_shutdown(error):
+            raise
         LOG.warning('Budget status evaluation failed.')
         return json.dumps({'ok': False, 'error': 'Budget status unavailable.'})
 

@@ -4,6 +4,7 @@ import logging
 from threading import RLock
 
 from .config import RUNTIMES
+from .errors import is_host_shutdown
 from .states import Reading, evaluate_snapshot, utc
 
 LOG = logging.getLogger(__name__)
@@ -46,7 +47,9 @@ class Usage:
                 if tick is not None and self._refresh_due(snapshot, stale, now):
                     self._schedule(core, provider, tick)
             reading = evaluate_snapshot(runtime, provider, snapshot, stale, self.config, now, history)
-        except (Exception, SystemExit):
+        except (Exception, SystemExit) as error:
+            if is_host_shutdown(error):
+                raise
             LOG.warning('Hermes usage cache or refresh unavailable.')
             reading = Reading('unknown', provider, warnings=('Hermes usage cache or refresh unavailable.',),
                               cache_gap=True)

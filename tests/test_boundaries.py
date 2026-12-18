@@ -69,6 +69,7 @@ class UsageEdges(unittest.TestCase):
             self.assertEqual('critical', reading.for_model('Fable').state)
 
     def test_forecast_only_raises_a_nonexhausted_window(self):
+        self.config = load((self.config.values | {'forecast_mode': 'raise'}).get)
         for percent, state, forecast in ((50, 'watch', True), (100, 'exhausted', False)):
             w = NS(label='Weekly', scope='account', used_percent=percent,
                    reset_at=self.now + timedelta(seconds=302400))

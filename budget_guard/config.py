@@ -10,6 +10,7 @@ LOG = logging.getLogger(__name__)
 RUNTIMES = ('claude', 'codex', 'local')
 LEVELS = ('ok', 'watch', 'warn', 'critical', 'exhausted')
 TITLE = 'Budget: {runtime} {state}, {left} % {window} left, reset {reset_local}'
+REVIEW_PATTERNS = [r'^\s*review\b', r'^\s*zweitmeinung\b', r'^\s*second opinion\b']
 DEFAULTS = {
     'profiles': {}, 'providers': {'codex': 'openai-codex'}, 'fallback': {},
     'thresholds': dict(zip(LEVELS[1:], (60, 75, 90, 100))),
@@ -18,7 +19,7 @@ DEFAULTS = {
     'hub_profile': 'default', 'reserved_profiles': [], 'advisor_parameter': 'option',
     'advisor_reroute': {}, 'refresh_min_seconds': 300, 'evaluate_every_seconds': 60,
     'hysteresis_percent': 2, 'enabled_boards': [], 'notice_title': TITLE,
-    'profile_models': {},
+    'profile_models': {}, 'review_patterns': REVIEW_PATTERNS, 'forecast_mode': 'warn',
 }
 
 
@@ -76,6 +77,17 @@ def title(value):
         return False
 
 
+def review_patterns(value):
+    if not isinstance(value, list) or not all(map(window_label, value)):
+        return False
+    try:
+        for pattern in value:
+            re.compile(pattern, re.IGNORECASE)
+    except (re.error, OverflowError):
+        return False
+    return True
+
+
 MAPPINGS = {
     'profiles': (slug, runtime), 'providers': (runtime, slug), 'fallback': (runtime, slug_list),
     'window_lengths': (window_label, positive_int), 'advisor_reroute': (runtime, advisor_map),
@@ -86,6 +98,8 @@ VALIDATORS = {
     'advisor_parameter': slug, 'refresh_min_seconds': positive_int,
     'evaluate_every_seconds': positive_int, 'enabled_boards': slug_list,
     'hysteresis_percent': lambda v: number(v) and 0 <= v <= 100, 'notice_title': title,
+    'review_patterns': review_patterns,
+    'forecast_mode': lambda value: value in ('warn', 'raise'),
 }
 
 
