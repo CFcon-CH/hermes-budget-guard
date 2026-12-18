@@ -95,3 +95,29 @@ class RoutingTests(unittest.TestCase):
             left, label, shown_reset = describe_window(reading)
             self.assertEqual(('7', 'weekly'), (left, label))
             self.assertEqual(stamp is None, shown_reset == 'unknown')
+
+    def test_configured_review_patterns_and_invalid_regex_fallback(self):
+        from budget_guard.hooks import Guard
+
+        usage = Mock(evaluate=Mock(return_value=self.readings))
+        config = load((self.config.values | {'review_patterns': [r'^QA verdict\b']}).get)
+        hook = Guard(config, usage).pre_tool_call
+        args = {'title': 'qa VERDICT', 'assignee': 'builder-a'}
+        self.assertEqual({'body': '[budget-guard] review work, not rerouted'},
+                         hook(tool_name='kanban_create', args=args)['args'])
+        with self.assertLogs('budget_guard.config'):
+            config = load((self.config.values | {'review_patterns': ['[']}).get)
+        self.assertIn('review_patterns', config.warnings[0])
+        args['title'] = 'ZWEITMEINUNG: Fix'
+        self.assertNotIn('assignee', Guard(config, usage).pre_tool_call(tool_name='kanban_create', args=args)['args'])
+
+    def test_forecast_cannot_trigger_advisor_routing_or_disqualify_a_healthy_target(self):
+        from budget_guard.routing import choose_target, rewrite_advisors
+
+        tasks = [{'option': 'advisor-a'}]
+        window = Window('Fable week', 'model', 89.99, None, 'critical', True, 'fable')
+        account = Window('Weekly', 'account', 89.99, None, 'critical', True)
+        readings = self.readings | {'claude': Reading('critical', windows=(window, account))}
+        config = load((self.config.values | {'forecast_mode': 'raise'}).get)
+        self.assertEqual(tasks, rewrite_advisors(tasks, readings, config))
+        self.assertEqual('builder-b', choose_target('builder-a', readings, config).target)

@@ -7,7 +7,7 @@ import runpy
 import shutil
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -63,7 +63,7 @@ def usage_probe(home):
     now = datetime.now(UTC)
     fixtures = {
         PROVIDERS[0]: usage.AccountUsageSnapshot(PROVIDERS[0], 'usage_api', now, windows=(
-            usage.AccountUsageWindow('Weekly', 95),)),
+            usage.AccountUsageWindow('Weekly', 95, reset_at=now + timedelta(days=3)),)),
         PROVIDERS[1]: usage.AccountUsageSnapshot(PROVIDERS[1], 'claude_code_get_usage', now, windows=(
             usage.AccountUsageWindow('Current week', 62), usage.AccountUsageWindow('Fable week', 95))),
     }
@@ -109,6 +109,25 @@ def pre(name, args):
     return rewritten
 
 
+def review_fixtures(kb, conn, tools):
+    parent = kb.create_task(conn, title='Build parent', assignee='builder-b', board=BOARD)
+    assert kb.complete_task(conn, parent, summary='Fixture completed')
+    args = {'title': 'Assess the result', 'body': 'Second opinion requested', 'assignee': 'builder-a',
+            'parents': [parent], 'board': BOARD}
+    review = pre('kanban_create', args)
+    assert review['assignee'] == 'builder-a' and 'review work, not rerouted' in review['body'], review
+    created = json.loads(tools._handle_create(review))
+    assert created['ok'] and kb.parent_ids(conn, created['task_id']) == [parent], created
+    build = pre('kanban_create', args | {'title': 'Build child', 'body': 'Follow-up build'})
+    assert build['assignee'] == 'local-a', build
+    # A separate card and a later tool link use the same dependency relation as CLI link.
+    linked = kb.create_task(conn, title='Check the result', body='Zweitmeinung requested', assignee='builder-a', board=BOARD)
+    result = json.loads(tools._handle_link({'parent_id': parent, 'child_id': linked, 'board': BOARD}))
+    assert result['ok'] and kb.parent_ids(conn, linked) == [parent], result
+    runtime_only = kb.create_task(conn, title='Build again', assignee='builder-a', parents=[parent], board=BOARD)
+    return (created['task_id'], linked), runtime_only
+
+
 def kanban_probe():
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as db
@@ -125,6 +144,7 @@ def kanban_probe():
     raw = registry.dispatch('budget_status', {})
     status = json.loads(raw) if isinstance(raw, str) else raw
     assert status['runtimes']['codex']['state'] == 'critical', status
+    assert 'projected full before reset' in status['runtimes']['codex']['warnings'][0], status
     assert status['runtimes']['claude']['state'] == 'watch', status
     assert status['runtimes']['claude']['profiles']['advisor-a'] == 'critical', status
     assert status['runtimes']['local']['state'] == 'ok', status
@@ -145,6 +165,7 @@ def kanban_probe():
         assert kb.claim_task(conn, running, claimer='probe')
         assert not kb.reassign_task(conn, running, 'builder-b', reclaim_first=False)
         assert kb.request_review(conn, review, summary='Fixture')
+        dedicated_reviews, runtime_only = review_fixtures(kb, conn, kanban_tools)
         def unexpected_spawn(*_args, **_kwargs):
             raise AssertionError('M0 may never spawn a worker.')
 
@@ -155,13 +176,21 @@ def kanban_probe():
         assert any('moved' in c.body for c in kb.list_comments(conn, ready))
         assert kb.get_task(conn, running).assignee == 'builder-a'
         assert kb.get_task(conn, review).status == 'review' and kb.get_task(conn, review).assignee == 'builder-a'
+        for card in dedicated_reviews:
+            task = kb.get_task(conn, card)
+            assert task is not None and task.assignee == 'builder-a'
+            assert [c.body for c in kb.list_comments(conn, card)] == ['[budget-guard] review work, not rerouted']
+        child = kb.get_task(conn, runtime_only)
+        assert child is not None and child.assignee == 'local-a'
         notices = kb.list_tasks(conn, tenant='hermes-budget-guard')
         assert len(notices) == 2 and {c.status for c in notices} == {'triage'}, notices
+        assert any('projected full before reset' in (c.body or '') for c in notices), notices
         blocked = kb.create_task(conn, title='Notification fixture', initial_status='blocked', board=BOARD)
         event_kinds = [r[0] for r in conn.execute('SELECT kind FROM task_events WHERE task_id = ?', (blocked,))]
         assert event_kinds == ['created', 'blocked'], event_kinds
         assert conn.execute('SELECT count(*) FROM kanban_notify_subs').fetchone()[0] == 0
     print('Dispatch tick: ready moved; running/review unchanged; triage notices; blocked emits created + blocked without subscriptions.')
+    print('Review protection: native create parents and later tool links held review assignments; parent runtime excluded for build.')
 
 
 def main():

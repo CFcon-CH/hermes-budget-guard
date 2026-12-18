@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -55,7 +56,8 @@ class BoardTests(unittest.TestCase):
                                      created_by, tenant, idempotency_key, claim_lock, consecutive_failures,
                                      last_failure_error);
                                   CREATE TABLE events (task, kind);
-                                  CREATE TABLE comments (task, author, body);''')
+                                  CREATE TABLE comments (task, author, body);
+                                  CREATE TABLE task_links (parent_id, child_id, PRIMARY KEY (parent_id, child_id));''')
 
     @contextmanager
     def connect(self, _board):
@@ -98,12 +100,134 @@ class BoardTests(unittest.TestCase):
                 'SELECT assignee FROM tasks WHERE id <= 3 ORDER BY id')])
             self.assertEqual(1, conn.execute('SELECT COUNT(*) FROM comments').fetchone()[0])
 
+    def test_review_and_parent_runtime_protection_at_create_and_tick(self):
+        from budget_guard.hooks import Guard
+
+        config = load({'profiles': {'builder-a': 'codex', 'builder-b': 'claude', 'builder-c': 'claude', 'local-a': 'local'},
+                       'fallback': {'codex': ['builder-b', 'local-a']}}.get)
+        readings = {'codex': Reading('critical'), 'claude': Reading('ok'), 'local': Reading('ok')}
+        fixture = FixtureBoard()
+        ticks = iter((1, 61))
+        guard = Guard(config, Mock(evaluate=Mock(return_value=readings)), clock=lambda: next(ticks))
+        native = SimpleNamespace(kanban_db_path=lambda board: self.path)
+        cases = [
+            ('  REviEW: changes', '', None, 'builder-a', True),
+            ('Assess the change', 'Second opinion requested', 1, 'builder-a', True),
+            ('Verify inputs', 'Build work', 1, 'local-a', False),
+            ('Build next step', 'Build work', 2, 'builder-b', False),
+            ('Build next step', 'Second opinion requested', None, 'builder-b', False),
+        ]
+        from budget_guard.kanban import Board
+
+        @contextmanager
+        def open_fixture(board):
+            with self.connect(board) as conn:
+                yield Board(fixture, conn, board)
+
+        guard.board_api = open_fixture
+        with (self.connect(None) as conn,
+              patch.dict('sys.modules', {'hermes_cli': SimpleNamespace(kanban_db=native)})):
+            with conn:
+                conn.executemany("INSERT INTO tasks(status, assignee) VALUES ('done', ?)",
+                                 [('builder-c',), ('builder-a',)])
+                for card_id, (title, body, parent, _, _) in enumerate(cases, start=3):
+                    conn.execute("INSERT INTO tasks(title, body, status, assignee) VALUES (?, ?, 'ready', 'builder-a')",
+                                 (title, body))
+                    if parent:
+                        conn.execute('INSERT INTO task_links VALUES (?, ?)', (parent, card_id))
+            for title, body, parent, target, review in cases:
+                with self.subTest(title=title, parent=parent):
+                    args = dict(title=title, body=body, assignee='builder-a', parents=[str(parent)] if parent else [])
+                    changes = guard.pre_tool_call(tool_name='kanban_create', args=args)['args']
+                    self.assertEqual(target, changes.get('assignee', 'builder-a'))
+                    self.assertEqual(review, 'review work, not rerouted' in changes['body'])
+            guard.tick(board='test')
+            guard.tick(board='test')
+            self.assertEqual([case[3] for case in cases], [r[0] for r in conn.execute(
+                'SELECT assignee FROM tasks WHERE status = ? ORDER BY id', ('ready',))])
+            comments = [r[0] for r in conn.execute('SELECT body FROM comments WHERE task IN (3, 4)')]
+            self.assertEqual(['[budget-guard] review work, not rerouted'] * 2, comments)
+
+    def test_forecast_warns_in_status_new_cards_ready_cards_and_notices_without_moving(self):
+        from budget_guard.hooks import Guard
+        from budget_guard.kanban import Board
+        from budget_guard.status_tool import status_json
+        from budget_guard.usage import Usage
+
+        now = datetime.now(UTC)
+        reset = now + timedelta(days=6)
+        expected = f'weekly projected full before reset ({reset:%a %H:%M UTC, %Y-%m-%d})'
+        window = SimpleNamespace(label='Weekly', used_percent=50, scope='account', reset_at=reset)
+        snapshot = SimpleNamespace(available=True, fetched_at=now, source='fixture', raw=None, windows=[window])
+        core = Mock(cached_account_usage=Mock(return_value=snapshot), snapshot_is_stale=Mock(return_value=False))
+        native = SimpleNamespace(kanban_db_path=lambda board: self.path)
+        with (self.connect(None) as conn,
+              patch.dict('sys.modules', {'hermes_cli': SimpleNamespace(kanban_db=native)})):
+            with conn:
+                conn.execute("INSERT INTO tasks(title, status, assignee) VALUES ('Build', 'ready', 'builder-a')")
+            usage = Usage(self.config, cache=lambda: core)
+            hook = Guard(self.config, usage).pre_tool_call
+            readings = usage.evaluate(now)
+            self.assertEqual('ok', readings['codex'].state)
+            self.assertIn(expected, json.loads(status_json(usage, now))['runtimes']['codex']['warnings'])
+            board = Board(FixtureBoard(), conn, 'test')
+            for _ in range(2):
+                board.apply(self.config, readings, now)
+            with patch.object(usage, 'evaluate', side_effect=AssertionError('expected board reading')):
+                result = hook(tool_name='kanban_create', args={'assignee': 'builder-a', 'title': 'Build'})
+            self.assertEqual({'body': f'[budget-guard] {expected}'}, result['args'])
+            self.assertEqual('builder-a', conn.execute('SELECT assignee FROM tasks WHERE id = 1').fetchone()[0])
+            self.assertEqual([f'[budget-guard] {expected}'], [r[0] for r in conn.execute('SELECT body FROM comments')])
+            notice, = conn.execute("SELECT body FROM tasks WHERE status = 'triage'")
+            self.assertIn(expected, notice[0])
+            window.reset_at = now + timedelta(hours=1)
+            board.apply(self.config, usage.evaluate(now), now)
+            self.assertEqual('archived', conn.execute('SELECT status FROM tasks WHERE id = 2').fetchone()[0])
+
+        raise_config = load((self.config.values | {'forecast_mode': 'raise'}).get)
+        window.used_percent, window.reset_at = 80, reset
+        usage = Usage(raise_config, cache=lambda: core)
+        readings = usage.evaluate(now)
+        self.assertEqual('critical', readings['codex'].state)
+        self.assertTrue(readings['codex'].windows[0].forecast_raised)
+        from budget_guard.routing import choose_target
+        self.assertIsNone(choose_target('builder-a', readings, raise_config).target)
+
+    def test_invalid_forecast_mode_falls_back_and_is_reported_in_status(self):
+        from budget_guard.status_tool import status_json
+        from budget_guard.usage import Usage
+
+        with self.assertLogs('budget_guard.config', 'WARNING'):
+            config = load({'forecast_mode': 'maybe'}.get)
+        self.assertEqual('warn', config['forecast_mode'])
+        self.assertIn('Invalid budget guard setting: forecast_mode', status_json(Usage(config), datetime.now(UTC)))
+
+    def test_tick_checks_links_after_the_ready_scan(self):
+        from budget_guard.kanban import Board
+
+        with self.connect(None) as conn:
+            with conn:
+                conn.execute("INSERT INTO tasks(status, assignee) VALUES ('done', 'local-a')")
+                conn.execute("INSERT INTO tasks(body, status, assignee) VALUES ('Review this', 'ready', 'builder-a')")
+            fixture = FixtureBoard()
+            ready, = fixture.list_tasks(conn, status='ready', assignee='builder-a')
+            with conn:
+                conn.execute('INSERT INTO task_links VALUES (1, 2)')
+            Board(fixture, conn, 'test')._move(ready, {'codex': Reading('critical')}, self.config, 'codex:1')
+            self.assertEqual('builder-a', conn.execute('SELECT assignee FROM tasks WHERE id = 2').fetchone()[0])
+            self.assertIn('review work, not rerouted', fixture.list_comments(conn, 2)[0].body)
+
     def test_tick_filters_and_fail_open(self):
         from budget_guard.hooks import Guard
 
+        class ConfigBackendUnavailable(SystemExit):
+            pass
+
         usage = Mock()
-        usage.evaluate.side_effect = SystemExit('do not leak')
-        with self.assertLogs('budget_guard.hooks', 'WARNING') as logs:
+        usage.evaluate.side_effect = ConfigBackendUnavailable('do not leak')
+        backend = SimpleNamespace(ConfigBackendUnavailable=ConfigBackendUnavailable)
+        with (patch.dict('sys.modules', {'hermes_cli.config_backend': backend}),
+              self.assertLogs('budget_guard.hooks', 'WARNING') as logs):
             guard = Guard(self.config, usage, clock=lambda: 1)
             guard.tick(board='test', dry_run=True)
             guard.tick(board='test', outcome='skipped_locked')
@@ -111,6 +235,23 @@ class BoardTests(unittest.TestCase):
             guard.tick(board='test')
         self.assertEqual(1, usage.evaluate.call_count)
         self.assertNotIn('do not leak', str(logs.output))
+
+    def test_host_shutdown_is_not_a_budget_error(self):
+        from budget_guard.hooks import Guard
+        from budget_guard.status_tool import status_json
+        from budget_guard.usage import Usage
+
+        now = datetime.now(UTC)
+        usage = Mock(config=self.config, evaluate=Mock(side_effect=SystemExit(42)))
+        guard = Guard(self.config, usage, clock=lambda: 1)
+        adapter = Usage(self.config, cache=Mock(side_effect=SystemExit(42)))
+        for call in (lambda: guard.tick(board='test'),
+                     lambda: guard.pre_tool_call(tool_name='kanban_create', args={}),
+                     lambda: status_json(usage, now),
+                     lambda: adapter.evaluate(now)):
+            with self.assertRaises(SystemExit) as raised:
+                call()
+            self.assertEqual(42, raised.exception.code)
 
     def test_private_adapter_resolves_board_names_and_closes_connection(self):
         from budget_guard.kanban import board_slug, open_board
@@ -245,7 +386,7 @@ class BoardTests(unittest.TestCase):
         with self.connect(None) as conn:
             self.assertEqual(['triage'], [r[0] for r in conn.execute('SELECT status FROM tasks')])
             row = conn.execute("SELECT state, episode FROM budget_guard_notices WHERE runtime = 'codex'").fetchone()
-            self.assertEqual(('exhausted', 1), tuple(row))
+            self.assertEqual(('critical', 1), tuple(row))
         tick(last_known + deadline, unavailable)
         with self.connect(None) as conn:
             self.assertEqual(['archived', 'triage'], [r[0] for r in conn.execute('SELECT status FROM tasks ORDER BY id')])

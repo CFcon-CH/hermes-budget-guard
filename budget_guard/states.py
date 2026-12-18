@@ -42,6 +42,7 @@ class Window:
     state: str
     forecast_raised: bool
     model: str = ''
+    projected_full: bool = False
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,11 @@ class Reading:
 
 def worst(windows):
     return max(windows, key=lambda w: (LEVELS.index(w.state), w.used_percent), default=None)
+
+
+def forecast_warnings(reading):
+    return tuple(sorted({f'{w.label.lower()} projected full before reset ({w.reset_at:%a %H:%M UTC, %Y-%m-%d})'
+                         for w in reading.windows if w.projected_full and w.reset_at is not None}))
 
 
 def _scoped_models(limits):
@@ -99,10 +105,12 @@ def _window(window, models, infer, config, now, history):
     label = f'{family.title()} week' if family else LABELS.get(window.label.lower(), 'Other window')
     key = (scope, family, window.label.lower())
     reset = utc(window.reset_at)
-    forecast = project(window.used_percent, reset, _length(window.label, config), now)
+    projected = window.used_percent < 100 and project(window.used_percent, reset, _length(window.label, config), now)
+    forecast = config['forecast_mode'] == 'raise' and projected
     base = severity(window.used_percent, config)
     level = severity(window.used_percent, config, history.get(key), forecast)
-    return key, level, Window(label, scope, window.used_percent, reset, LEVELS[level], forecast and base < 4, family)
+    return key, level, Window(label, scope, window.used_percent, reset, LEVELS[level],
+                              forecast and base < 4, family, projected)
 
 
 def _limits(snapshot):
