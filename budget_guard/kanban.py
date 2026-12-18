@@ -1,10 +1,18 @@
 """One compatibility boundary for the private Hermes Kanban v1.0.6 API."""
 
-from contextlib import contextmanager
+import json
+import sqlite3
+from contextlib import closing, contextmanager
+from dataclasses import asdict
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from .notify import OWNER, notice_reading, notice_text
 from .routing import LIMITED, MARK, assignment_note, choose_target, profile_reading
+from .states import Reading, Window
+
+# Match Hermes 1.0.6's core snapshot staleness limit, even if ticks stop.
+READING_MAX_AGE_SECONDS = 900
 
 
 def board_slug(board):
@@ -21,14 +29,58 @@ def open_board(board):
         yield Board(kanban_db, conn, board)
 
 
+def _live_stamp(stamp, now):
+    return 0 <= now.timestamp() - stamp <= READING_MAX_AGE_SECONDS
+
+
+def _window_from_json(window):
+    reset = window['reset_at']
+    return Window(**(window | {'reset_at': datetime.fromisoformat(reset) if reset else None}))
+
+
+def read_board_readings(board, config, now):
+    """Read just the latest committed slate, without initialization or a lock wait."""
+    try:
+        from hermes_cli import kanban_db
+
+        path = kanban_db.kanban_db_path(board=board).resolve().as_uri()
+        with closing(sqlite3.connect(path + '?mode=ro', uri=True, timeout=0)) as conn:
+            row = conn.execute('SELECT evaluated_at, payload FROM budget_guard_readings WHERE slot = 1').fetchone()
+        if row is None or not _live_stamp(row[0], now):
+            return {}
+        return {runtime: Reading(state, provider, windows=tuple(map(_window_from_json, windows)))
+                for runtime, (state, provider, fetched_at, windows) in json.loads(row[1]).items()
+                if provider == config['providers'].get(runtime)
+                and (fetched_at is None or _live_stamp(fetched_at, now))}
+    except (ImportError, OSError, sqlite3.Error, AttributeError, KeyError, TypeError, ValueError):
+        return {}
+
+
+def _serialize(readings):
+    return json.dumps({runtime: (reading.state, reading.provider,
+                                 reading.fetched_at.timestamp() if reading.windows and reading.fetched_at else None,
+                                 [asdict(window) for window in reading.windows])
+                       for runtime, reading in readings.items()}, default=datetime.isoformat)
+
+
 class Board:
     def __init__(self, core, conn, slug):
         self.core = core
         self.conn = conn
         self.slug = slug
 
-    def apply(self, config, readings):
+    def apply(self, config, readings, now=None):
+        now = datetime.now(UTC) if now is None else now
         with self.core.write_txn(self.conn):
+            self.conn.execute('''CREATE TABLE IF NOT EXISTS budget_guard_readings (
+                                 slot INTEGER PRIMARY KEY CHECK(slot = 1),
+                                 evaluated_at REAL NOT NULL, payload TEXT NOT NULL)''')
+            cur = self.conn.execute('''INSERT INTO budget_guard_readings VALUES (1, ?, ?)
+                ON CONFLICT(slot) DO UPDATE SET evaluated_at=excluded.evaluated_at, payload=excluded.payload
+                WHERE excluded.evaluated_at >= budget_guard_readings.evaluated_at''',
+                                    (now.timestamp(), _serialize(readings)))
+            if not cur.rowcount:
+                return  # A slower tick must not overwrite a newer evaluation.
             self.conn.execute('''CREATE TABLE IF NOT EXISTS budget_guard_notices (
                                  runtime TEXT PRIMARY KEY, state TEXT NOT NULL,
                                  episode INTEGER NOT NULL, card_id TEXT)''')
@@ -42,10 +94,12 @@ class Board:
     def _notice(self, runtime, reading, config):
         previous = self.conn.execute('SELECT state, episode, card_id FROM budget_guard_notices WHERE runtime = ?',
                                      (runtime,)).fetchone()
-        if previous and previous['state'] == reading.state:
+        # Missing data is not evidence of a quota transition; routing still
+        # uses the current unknown reading, never the old episode's severity.
+        if previous and (reading.cache_gap or previous['state'] == reading.state):
             return previous['episode']
-        if previous and not self._retire(previous['card_id']):
-            return previous['episode']
+        if previous:
+            self._retire(previous['card_id'])
         episode = previous['episode'] + 1 if previous else 1
         card = None
         if reading.state != 'ok' and (previous or reading.state != 'unknown'):
@@ -64,18 +118,14 @@ class Board:
 
     def _retire(self, card):
         if card is None:
-            return True
+            return
         row = self.conn.execute('SELECT status FROM tasks WHERE id = ? AND tenant = ? AND created_by = ?',
                                 (card, OWNER, OWNER)).fetchone()
-        if row is None or row['status'] in ('done', 'archived'):
-            return True
         # Native archive_task cannot nest and may terminate a running worker.
         # Only untouched triage notices may be retired by the plugin.
-        if row['status'] != 'triage':
-            return False
-        self.conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (card,))
-        self.core._append_event(self.conn, card, 'archived', None)
-        return True
+        if row is not None and row['status'] == 'triage':
+            self.conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (card,))
+            self.core._append_event(self.conn, card, 'archived', None)
 
     def _move_history(self, task_id, episode):
         moved = f'{MARK} moved '

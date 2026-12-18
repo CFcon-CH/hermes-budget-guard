@@ -63,6 +63,23 @@ class CoreTests(unittest.TestCase):
             usage.evaluate(now, tick=elapsed)
         self.assertEqual(2, core.refresh_account_usage_async.call_count)
 
+    def test_refresh_starts_while_snapshot_is_still_fresh(self):
+        from budget_guard.config import load
+        from budget_guard.usage import Usage
+
+        config = load({'profiles': {'builder-a': 'codex'}, 'refresh_min_seconds': 300}.get)
+        core = Mock()
+        core.snapshot_is_stale.return_value = False
+        now = datetime.now(UTC)
+        core.cached_account_usage.return_value = NS(available=True, fetched_at=now, source='fixture', raw=None,
+            windows=[NS(label='Weekly', scope='account', used_percent=95, reset_at=None)])
+        usage = Usage(config, cache=lambda: core)
+        for elapsed, count in ((299, 0), (300, 1), (599, 1), (600, 2)):
+            self.assertEqual('critical', usage.evaluate(now + timedelta(seconds=elapsed), tick=elapsed)['codex'].state)
+            self.assertEqual(count, core.refresh_account_usage_async.call_count)
+        usage.evaluate(now + timedelta(seconds=899))
+        self.assertEqual(2, core.refresh_account_usage_async.call_count)
+
     def test_invalid_percent_and_legacy_claude_fail_open(self):
         from budget_guard.config import load
         from budget_guard.states import evaluate_snapshot

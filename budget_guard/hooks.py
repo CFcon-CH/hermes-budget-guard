@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from threading import Lock
 from time import monotonic
 
-from .kanban import board_slug, open_board
+from .kanban import board_slug, open_board, read_board_readings
 from .routing import MARK, assignment_note, choose_target, rewrite_advisors
 
 LOG = logging.getLogger(__name__)
@@ -25,9 +25,13 @@ class Guard:
         try:
             if tool_name not in ('kanban_create', 'delegate_task'):
                 return None
-            if self.config['enabled_boards'] and self.resolve(args.get('board')) not in self.config['enabled_boards']:
+            board = args.get('board') if tool_name == 'kanban_create' else None
+            if self.config['enabled_boards'] and self.resolve(board) not in self.config['enabled_boards']:
                 return None
-            readings = self.usage.evaluate(datetime.now(UTC))
+            now = datetime.now(UTC)
+            readings = read_board_readings(board, self.config, now)
+            if self.config.runtimes - readings.keys():
+                readings = self.usage.evaluate(now) | readings
             if tool_name == 'kanban_create':
                 return self._create(args, readings)
             before = args.get('tasks')
@@ -65,7 +69,7 @@ class Guard:
 
     def tick(self, *, board=None, dry_run=False, outcome=None, **_):
         try:
-            if dry_run or outcome == 'skipped_locked' or not self.config['profiles']:
+            if dry_run or outcome == 'skipped_locked' or not self.config.runtimes:
                 return
             board = board or self.resolve(None)
             if self.config['enabled_boards'] and board not in self.config['enabled_boards']:
@@ -73,8 +77,9 @@ class Guard:
             now = self.clock()
             if not self._claim_tick(board, now):
                 return
-            readings = self.usage.evaluate(datetime.now(UTC), tick=now)
+            evaluated_at = datetime.now(UTC)
+            readings = self.usage.evaluate(evaluated_at, tick=now)
             with self.board_api(board) as store:
-                store.apply(self.config, readings)
+                store.apply(self.config, readings, evaluated_at)
         except (Exception, SystemExit):
             LOG.warning('Budget guard dispatch evaluation unavailable; Kanban continues.')
