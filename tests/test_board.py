@@ -218,6 +218,60 @@ class BoardTests(unittest.TestCase):
             row = conn.execute("SELECT state, episode FROM budget_guard_notices WHERE runtime = 'codex'").fetchone()
             self.assertEqual(('critical', 1), tuple(row))
 
+    def test_prolonged_cache_gap_opens_one_unknown_notice_at_deadline(self):
+        from budget_guard.kanban import NOTICE_GRACE_SECONDS, Board
+        from budget_guard.usage import Usage
+
+        core = Mock()
+        start = datetime(2026, 1, 1, tzinfo=UTC)
+        deadline = timedelta(seconds=NOTICE_GRACE_SECONDS)
+        last_known = start + timedelta(minutes=5)
+        window = SimpleNamespace(label='Weekly', scope='account', used_percent=95,
+                                 reset_at=last_known + timedelta(hours=12))
+
+        def tick(now, snapshot):
+            core.cached_account_usage.return_value = snapshot
+            core.snapshot_is_stale.return_value = False
+            readings = Usage(self.config, cache=lambda: core).evaluate(now)
+            with self.connect(None) as conn:
+                Board(FixtureBoard(), conn, 'test').apply(self.config, readings, now)
+
+        for now in (start, last_known):
+            tick(now, SimpleNamespace(available=True, fetched_at=now, windows=[window],
+                                      source='fixture', raw=None))
+        unavailable = SimpleNamespace(available=False, fetched_at=last_known)
+        tick(last_known + timedelta(seconds=1), unavailable)
+        tick(last_known + deadline - timedelta(seconds=1), None)
+        with self.connect(None) as conn:
+            self.assertEqual(['triage'], [r[0] for r in conn.execute('SELECT status FROM tasks')])
+            row = conn.execute("SELECT state, episode FROM budget_guard_notices WHERE runtime = 'codex'").fetchone()
+            self.assertEqual(('exhausted', 1), tuple(row))
+        tick(last_known + deadline, unavailable)
+        with self.connect(None) as conn:
+            self.assertEqual(['archived', 'triage'], [r[0] for r in conn.execute('SELECT status FROM tasks ORDER BY id')])
+        for hour in range(1, 13):
+            tick(last_known + timedelta(hours=hour), unavailable if hour <= 6 else None)
+        with self.connect(None) as conn:
+            rows = conn.execute('SELECT status, title FROM tasks ORDER BY id').fetchall()
+            self.assertEqual(['archived', 'triage'], [r['status'] for r in rows])
+            self.assertIn('codex unknown', rows[1]['title'])
+            row = conn.execute("SELECT state, episode FROM budget_guard_notices WHERE runtime = 'codex'").fetchone()
+            self.assertEqual(('unknown', 2), tuple(row))
+
+    def test_legacy_notice_has_no_grace_without_a_known_timestamp(self):
+        from budget_guard.kanban import Board
+
+        with self.connect(None) as conn:
+            conn.executescript('''CREATE TABLE budget_guard_notices (
+                runtime TEXT PRIMARY KEY, state TEXT NOT NULL, episode INTEGER NOT NULL, card_id TEXT);
+                INSERT INTO budget_guard_notices VALUES ('codex', 'exhausted', 4, '1');
+                INSERT INTO tasks (id, status, created_by, tenant)
+                    VALUES (1, 'triage', 'hermes-budget-guard', 'hermes-budget-guard');''')
+            Board(FixtureBoard(), conn, 'test').apply(self.config, {'codex': Reading('unknown', cache_gap=True)})
+            row = conn.execute('SELECT state, episode FROM budget_guard_notices').fetchone()
+            self.assertEqual(('unknown', 5), tuple(row))
+            self.assertEqual(['archived', 'triage'], [r[0] for r in conn.execute('SELECT status FROM tasks ORDER BY id')])
+
     def test_worker_uses_only_fresh_readings_from_selected_board(self):
         from budget_guard.hooks import Guard
         from budget_guard.kanban import Board
