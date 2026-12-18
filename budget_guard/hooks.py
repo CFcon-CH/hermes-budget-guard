@@ -8,12 +8,15 @@ from time import monotonic
 from .errors import is_host_shutdown
 from .kanban import board_slug, open_board, read_board_readings, read_parent_assignees
 from .routing import (
+    LIMITED,
     MARK,
     REVIEW_NOTE,
     assignment_note,
     choose_target,
     is_review,
+    profile_reading,
     rewrite_advisors,
+    routing_state,
 )
 from .states import forecast_warnings
 
@@ -62,9 +65,12 @@ class Guard:
         if body is not None and not isinstance(body, str):
             return None  # Let the native schema/handler reject invalid input.
         parents = args.get('parents') or ()
-        if is_review(args.get('title'), body, bool(parents), self.config):
-            return self._annotate(body, REVIEW_NOTE)
         profile = assignee.strip().lower()
+        if is_review(args.get('title'), body, bool(parents), self.config):
+            if profile not in self.config['profiles'] or self.config.protected(profile):
+                return None
+            reading = profile_reading(profile, readings, self.config)
+            return self._annotate(body, REVIEW_NOTE) if routing_state(reading, self.config) in LIMITED else None
         decision = choose_target(profile, readings, self.config,
                                  parents=read_parent_assignees(board, parents))
         notes = list(forecast_warnings(decision.reading))

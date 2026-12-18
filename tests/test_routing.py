@@ -111,6 +111,25 @@ class RoutingTests(unittest.TestCase):
         args['title'] = 'ZWEITMEINUNG: Fix'
         self.assertNotIn('assignee', Guard(config, usage).pre_tool_call(tool_name='kanban_create', args=args)['args'])
 
+    def test_review_create_leaves_out_of_scope_bodies_unchanged(self):
+        from budget_guard.hooks import Guard
+
+        window = Window('Weekly', 'account', 89, datetime.now(UTC), 'critical', True, projected_full=True)
+        for reason, config, assignee, reading in (
+            ('default config', load({}.get), 'builder-a', self.readings['codex']),
+            ('protected hub', self.config, '  HUB  ', self.readings['codex']),
+            ('reserved reviewer', self.config, 'reviewer', self.readings['codex']),
+            ('unmapped', self.config, 'external', self.readings['codex']),
+            ('healthy', self.config, 'builder-a', Reading('ok')),
+            ('unknown', self.config, 'builder-a', Reading('unknown')),
+            ('forecast only', self.config, 'builder-a', Reading('critical', windows=(window,))),
+        ):
+            with self.subTest(reason=reason):
+                usage = Mock(evaluate=Mock(return_value=self.readings | {'codex': reading}))
+                hook = Guard(config, usage).pre_tool_call
+                args = {'title': 'Review: PR 12', 'body': 'Original', 'assignee': assignee}
+                self.assertIsNone(hook(tool_name='kanban_create', args=args))
+
     def test_forecast_cannot_trigger_advisor_routing_or_disqualify_a_healthy_target(self):
         from budget_guard.routing import choose_target, rewrite_advisors
 
