@@ -13,6 +13,8 @@ from .states import Reading, Window
 
 # Match Hermes 1.0.6's core snapshot staleness limit, even if ticks stop.
 READING_MAX_AGE_SECONDS = 900
+# Hold only the notice episode, not routing, during a brief cache gap.
+NOTICE_GRACE_SECONDS = READING_MAX_AGE_SECONDS
 
 
 def board_slug(board):
@@ -71,6 +73,7 @@ class Board:
 
     def apply(self, config, readings, now=None):
         now = datetime.now(UTC) if now is None else now
+        evaluated_at = now.timestamp()
         with self.core.write_txn(self.conn):
             self.conn.execute('''CREATE TABLE IF NOT EXISTS budget_guard_readings (
                                  slot INTEGER PRIMARY KEY CHECK(slot = 1),
@@ -78,26 +81,39 @@ class Board:
             cur = self.conn.execute('''INSERT INTO budget_guard_readings VALUES (1, ?, ?)
                 ON CONFLICT(slot) DO UPDATE SET evaluated_at=excluded.evaluated_at, payload=excluded.payload
                 WHERE excluded.evaluated_at >= budget_guard_readings.evaluated_at''',
-                                    (now.timestamp(), _serialize(readings)))
+                                    (evaluated_at, _serialize(readings)))
             if not cur.rowcount:
                 return  # A slower tick must not overwrite a newer evaluation.
-            self.conn.execute('''CREATE TABLE IF NOT EXISTS budget_guard_notices (
-                                 runtime TEXT PRIMARY KEY, state TEXT NOT NULL,
-                                 episode INTEGER NOT NULL, card_id TEXT)''')
-            episodes = {runtime: self._notice(runtime, notice_reading(runtime, reading, config), config)
+            self._ensure_notice_schema()
+            episodes = {runtime: self._notice(runtime, notice_reading(runtime, reading, config), config, evaluated_at)
                         for runtime, reading in readings.items()}
         for profile, runtime in config['profiles'].items():
             if not config.protected(profile) and profile_reading(profile, readings, config).state in LIMITED:
                 for task in self.core.list_tasks(self.conn, status='ready', assignee=profile):
                     self._move(task, readings, config, f'{runtime}:{episodes[runtime]}')
 
-    def _notice(self, runtime, reading, config):
-        previous = self.conn.execute('SELECT state, episode, card_id FROM budget_guard_notices WHERE runtime = ?',
-                                     (runtime,)).fetchone()
-        # Missing data is not evidence of a quota transition; routing still
-        # uses the current unknown reading, never the old episode's severity.
-        if previous and (reading.cache_gap or previous['state'] == reading.state):
-            return previous['episode']
+    def _ensure_notice_schema(self):
+        self.conn.execute('''CREATE TABLE IF NOT EXISTS budget_guard_notices (
+                             runtime TEXT PRIMARY KEY, state TEXT NOT NULL,
+                             episode INTEGER NOT NULL, card_id TEXT, known_at REAL)''')
+        columns = {row['name'] for row in self.conn.execute('PRAGMA table_info(budget_guard_notices)')}
+        if 'known_at' not in columns:
+            # No timestamp can be inferred safely for notices from an older build.
+            self.conn.execute('ALTER TABLE budget_guard_notices ADD COLUMN known_at REAL')
+
+    def _notice(self, runtime, reading, config, evaluated_at):
+        previous = self.conn.execute(
+            'SELECT state, episode, card_id, known_at FROM budget_guard_notices WHERE runtime = ?', (runtime,)
+        ).fetchone()
+        known_at = None if reading.state == 'unknown' else evaluated_at
+        if previous:
+            last_known = previous['known_at']
+            if reading.cache_gap and last_known is not None and evaluated_at - last_known < NOTICE_GRACE_SECONDS:
+                return previous['episode']
+            if previous['state'] == reading.state:
+                self.conn.execute('UPDATE budget_guard_notices SET known_at = ? WHERE runtime = ?',
+                                  (known_at, runtime))
+                return previous['episode']
         if previous:
             self._retire(previous['card_id'])
         episode = previous['episode'] + 1 if previous else 1
@@ -110,10 +126,11 @@ class Board:
                                          created_by=OWNER, tenant=OWNER, workspace_kind='scratch',
                                          triage=True, initial_status='running', board=self.slug,
                                          idempotency_key=f'{OWNER}:{runtime}:{episode}:{uuid4().hex}')
-        self.conn.execute('''INSERT INTO budget_guard_notices VALUES (?, ?, ?, ?)
+        self.conn.execute('''INSERT INTO budget_guard_notices (runtime, state, episode, card_id, known_at)
+                             VALUES (?, ?, ?, ?, ?)
                              ON CONFLICT(runtime) DO UPDATE SET state=excluded.state,
-                                 episode=excluded.episode, card_id=excluded.card_id''',
-                          (runtime, reading.state, episode, card))
+                                 episode=excluded.episode, card_id=excluded.card_id, known_at=excluded.known_at''',
+                          (runtime, reading.state, episode, card, known_at))
         return episode
 
     def _retire(self, card):
