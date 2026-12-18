@@ -1,0 +1,23 @@
+# Local draft only. This private repository is not a catalog submission.
+name: hermes-budget-guard
+repo: https://github.com/CFcon-CH/hermes-budget-guard
+sha: '<release-commit-sha>'
+subdir: ''
+title: Hermes Budget Guard
+description: Watch cached subscription usage and reroute new Kanban build work before it starts.
+maintainer: CFcon-CH
+tier: community
+category: automation
+requires_hermes: '>=1.0.6'
+docs_url: https://github.com/CFcon-CH/hermes-budget-guard#readme
+version: '0.1.0'
+readme: true
+platforms: [windows, linux]
+known_issues:
+  - Requires private Hermes usage-cache and Kanban APIs; recheck on upgrades.
+  - Board notices do not deliver native Desktop notifications.
+capabilities:
+  provides_tools: [budget_status]
+  provides_hooks: [pre_tool_call, on_kanban_dispatch_tick]
+  provides_middleware: []
+  requires_env: []

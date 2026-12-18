@@ -1,0 +1,227 @@
+"""Offline Hermes 1.0.6 probe. Pass matching source and optional payload site-packages."""
+
+import argparse
+import json
+import os
+import runpy
+import shutil
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+CONFIG = '''
+toolsets: [kanban, budget-guard]
+plugins:
+  isolation: in_process
+  enabled: [hermes-budget-guard]
+  entries:
+    hermes-budget-guard:
+      settings:
+        enabled_boards: [probe-board]
+        evaluate_every_seconds: 1
+        profiles: {builder-a: codex, builder-b: claude, advisor-a: claude, local-a: local}
+        profile_models: {advisor-a: fable}
+        providers: {claude: probe-claude}
+        fallback: {codex: [builder-b, local-a], claude: [local-a]}
+        advisor_reroute: {claude: {advisor-a: advisor-b}}
+'''
+BOARD = 'probe-board'
+PROVIDERS = ('openai-codex', 'probe-claude')
+REPO = Path(__file__).resolve().parents[1]
+
+
+def isolate(root):
+    home = root / 'profile'
+    os.environ.update(HOME=str(root), USERPROFILE=str(root), HERMES_HOME=str(home),
+                      HERMES_RUNTIME_DIR=str(root / 'runtime'), HERMES_KANBAN_BOARD=BOARD,
+                      HERMES_KANBAN_HOME=str(root / 'kanban'),
+                      XDG_CONFIG_HOME=str(root / 'config'), XDG_CACHE_HOME=str(root / 'cache'),
+                      APPDATA=str(root / 'appdata'), LOCALAPPDATA=str(root / 'localappdata'),
+                      TEMP=str(root), TMP=str(root), TMPDIR=str(root))
+    return home
+
+
+def install_fixture(root):
+    home = isolate(root)
+    stage = root / 'stage' / 'hermes-budget-guard'
+    shutil.copytree(REPO / 'budget_guard', stage / 'budget_guard', ignore=shutil.ignore_patterns('__pycache__'))
+    for name in ('__init__.py', 'plugin.yaml', 'README.md', 'LICENSE'):
+        shutil.copyfile(REPO / name, stage / name)
+    shutil.copytree(stage, home / 'plugins' / 'hermes-budget-guard')
+    (home / 'config.yaml').write_text(CONFIG, encoding='utf-8')
+    return home, stage
+
+
+def usage_probe(home):
+    from agent import account_usage as usage
+    from agent import account_usage_cache as cache
+
+    now = datetime.now(UTC)
+    fixtures = {
+        PROVIDERS[0]: usage.AccountUsageSnapshot(PROVIDERS[0], 'usage_api', now, windows=(
+            usage.AccountUsageWindow('Weekly', 95),)),
+        PROVIDERS[1]: usage.AccountUsageSnapshot(PROVIDERS[1], 'claude_code_get_usage', now, windows=(
+            usage.AccountUsageWindow('Current week', 62), usage.AccountUsageWindow('Fable week', 95))),
+    }
+
+    def fake_fetch(provider, **_):
+        snapshot = fixtures[provider]
+        cache.remember_account_usage(provider, snapshot)
+        return snapshot
+
+    assert all(cache.cached_account_usage(p) is None for p in PROVIDERS)
+    with patch.object(usage, 'fetch_account_usage', side_effect=fake_fetch) as fetch:
+        threads = cache.refresh_account_usage_async(PROVIDERS)
+        for thread in threads:
+            thread.join(5)
+            assert not thread.is_alive()
+        assert fetch.call_count == 2
+        assert not cache.refresh_account_usage_async(PROVIDERS)
+    assert all(cache.cached_account_usage(p) is fixtures[p] for p in PROVIDERS)
+    with patch.dict(os.environ, {'HERMES_HOME': str(home.parent / 'other-profile')}):
+        assert all(cache.cached_account_usage(p) is None for p in PROVIDERS)
+    assert cache.cached_account_usage(PROVIDERS[0]) is fixtures[PROVIDERS[0]]
+    print('Usage: same-process async refresh populated both test slots; other profile empty; refresh deduplicated.',
+          flush=True)
+
+
+def delegation_probe(official):
+    model_map = runpy.run_path(str(official / 'advanced-delegation' / 'model_map.py'))
+    provider = model_map['ModelMapDelegationProvider']()
+    options = [{'name': name, 'description': 'Fixture route', 'provider': 'openai-codex', 'model': 'fixture-model'}
+               for name in ('advisor-a', 'advisor-b')]
+    settings = {'backend': 'model_map', 'backends': {'model_map': {'options': options}}}
+    schema = provider.task_parameters(settings)
+    assert schema['option']['enum'] == ['advisor-a', 'advisor-b'], schema
+    print('Advanced Delegation model_map: schema uses option; enum contains the two fixture values.')
+
+
+def kanban_probe():
+    from agent.tool_executor import _pre_tool_block, _ToolCallRef
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as db
+    from hermes_cli import plugins
+    from hermes_cli.kanban_db_boards import create_board
+    from hermes_cli.kanban_db_dispatch import dispatch_once
+    from tools import kanban_tools
+    from tools.registry import registry
+
+    create_board(BOARD)
+    plugins.discover_plugins()
+    entry = registry.get_entry('budget_status')
+    assert entry is not None and entry.check_fn is not None and entry.check_fn()
+    raw = registry.dispatch('budget_status', {})
+    status = json.loads(raw) if isinstance(raw, str) else raw
+    assert status['runtimes']['codex']['state'] == 'critical', status
+    assert status['runtimes']['claude']['state'] == 'watch', status
+    assert status['runtimes']['claude']['profiles']['advisor-a'] == 'critical', status
+    assert status['runtimes']['local']['state'] == 'ok', status
+
+    def pre(name, args):
+        blocked, rewritten = _pre_tool_block(SimpleNamespace(session_id='probe'),
+                                             _ToolCallRef(name, args, 'probe', 'call', []))
+        assert blocked is None
+        return rewritten
+
+    args = {'title': 'Fixture create', 'body': 'Probe', 'assignee': 'builder-a', 'board': BOARD}
+    rewritten = pre('kanban_create', args)
+    assert rewritten['assignee'] == 'builder-b' and '[budget-guard]' in rewritten['body'], rewritten
+    result = json.loads(kanban_tools._handle_create(rewritten))
+    assert result['ok'], result
+    options = pre('delegate_task', {'tasks': [{'goal': 'Fixture', 'option': 'advisor-a'}, {'goal': 'No option'}]})
+    assert options['tasks'] == [{'goal': 'Fixture', 'option': 'advisor-b'}, {'goal': 'No option'}], options
+    assert pre('kanban_request_review', {'reviewer': 'builder-b'}) == {'reviewer': 'builder-b'}
+    print('Discovery, status registry, real executor modify, Kanban create handler, advisor rewrite: OK.')
+    with db.connect_closing(board=BOARD) as conn:
+        ready, running, review, native_ready = [kb.create_task(conn, title=title, assignee='builder-a', board=BOARD)
+                                                for title in ('ready', 'running', 'review', 'native ready')]
+        assert kb.reassign_task(conn, native_ready, 'builder-b', reclaim_first=False)
+        assert kb.claim_task(conn, running, claimer='probe')
+        assert not kb.reassign_task(conn, running, 'builder-b', reclaim_first=False)
+        assert kb.request_review(conn, review, summary='Fixture')
+        def unexpected_spawn(*_args, **_kwargs):
+            raise AssertionError('M0 may never spawn a worker.')
+
+        dispatch_once(conn, board=BOARD, dry_run=True, max_spawn=0, spawn_fn=unexpected_spawn)
+        assert kb.get_task(conn, ready).assignee == 'builder-a'
+        dispatch_once(conn, board=BOARD, max_spawn=0, reconcile_orphans=False, spawn_fn=unexpected_spawn)
+        assert kb.get_task(conn, ready).assignee == 'builder-b', kb.get_task(conn, ready)
+        assert any('moved' in c.body for c in kb.list_comments(conn, ready))
+        assert kb.get_task(conn, running).assignee == 'builder-a'
+        assert kb.get_task(conn, review).status == 'review' and kb.get_task(conn, review).assignee == 'builder-a'
+        notices = kb.list_tasks(conn, tenant='hermes-budget-guard')
+        assert len(notices) == 2 and {c.status for c in notices} == {'triage'}, notices
+        blocked = kb.create_task(conn, title='Notification fixture', initial_status='blocked', board=BOARD)
+        event_kinds = [r[0] for r in conn.execute('SELECT kind FROM task_events WHERE task_id = ?', (blocked,))]
+        assert event_kinds == ['created', 'blocked'], event_kinds
+        assert conn.execute('SELECT count(*) FROM kanban_notify_subs').fetchone()[0] == 0
+    print('Dispatch tick: ready moved; running/review unchanged; triage notices; blocked emits created + blocked without subscriptions.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--hermes-src', type=Path, required=True)
+    parser.add_argument('--site-packages', type=Path)
+    parser.add_argument('--official-plugins', type=Path, help='Optional pinned checkout for the advisor schema probe.')
+    parser.add_argument('--cache-child', type=Path, metavar='EXISTING_FIXTURE')
+    args = parser.parse_args()
+    source = args.hermes_src.resolve()
+    sys.path.append(str(source))
+    if args.site_packages:
+        sys.path.append(str(args.site_packages.resolve()))
+    keep = {'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'LANG'}
+    for key in list(os.environ):
+        if key not in keep:
+            del os.environ[key]
+
+    def offline(event, _args):
+        if event in ('socket.connect', 'socket.getaddrinfo', 'socket.gethostbyname'):
+            raise AssertionError(f'Unexpected network operation: {event}')
+
+    sys.addaudithook(offline)
+    scratch = REPO / '.local'
+    scratch.mkdir(exist_ok=True)
+    if args.cache_child:
+        fixture = args.cache_child.resolve()
+        assert fixture.parent == scratch.resolve() and fixture.name.startswith('m0-')
+        home = isolate(fixture)
+        assert (home / 'config.yaml').is_file()
+        from agent import account_usage_cache as cache
+
+        assert all(cache.cached_account_usage(p) is None for p in PROVIDERS)
+        print('Fresh process, same fixture profile: both cache slots empty.', flush=True)
+        return
+    with TemporaryDirectory(prefix='m0-', dir=scratch) as path:
+        root = Path(path)
+        home, stage = install_fixture(root)
+        usage_probe(home)
+        child = [sys.executable, '-B', str(Path(__file__).resolve()), '--hermes-src', str(source),
+                 '--cache-child', str(root)]
+        if args.site_packages:
+            child.extend(('--site-packages', str(args.site_packages.resolve())))
+        subprocess.run(child, check=True, timeout=30)
+        kanban_probe()
+        if args.official_plugins:
+            delegation_probe(args.official_plugins.resolve())
+        from hermes_cli.plugins_cmd_catalog import cmd_validate
+
+        # Invoke the same validator command implementation without the general
+        # CLI bootstrap (a new packaged home can otherwise fetch defaults).
+        # Apply the same audit guard to the validator's capability subprocess.
+        (root / 'sitecustomize.py').write_text(
+            'import sys\n'
+            'def no_network(event, args):\n'
+            '    if event in ("socket.connect", "socket.getaddrinfo", "socket.gethostbyname"):\n'
+            '        raise AssertionError("Network forbidden in M0")\n'
+            'sys.addaudithook(no_network)\n', encoding='utf-8')
+        os.environ['PYTHONPATH'] = os.pathsep.join(str(p) for p in (root, source, args.site_packages) if p)
+        os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
+        cmd_validate(str(stage), as_json=True)
+
+
+if __name__ == '__main__':
+    main()

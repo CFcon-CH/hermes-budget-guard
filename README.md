@@ -1,5 +1,79 @@
-# hermes-budget-guard
+# Hermes Budget Guard
 
-Hermes Agent plugin that watches the remaining subscription quota of each runtime and routes new Kanban work away from runtimes that are running low.
+A Hermes Agent plugin that reads subscription quota from the core usage cache and sends new build work to the first configured runtime with quota to spare. It never moves a running job or a review. `budget_status` explains what the current process can see without requesting a refresh.
 
-Work in progress.
+## Before you install
+
+- Use Hermes Agent 1.0.6 and Python 3.11–3.14. Re-run the native probe before upgrading Hermes. The plugin targets the **in-process** runtime: it needs the dispatcher's own usage cache and board connection. We do not recommend relaxing plugin isolation for an entire profile without assessing the other plugins installed there.
+- The plugin imports private `agent.account_usage_cache`, `hermes_cli.kanban_db` and `hermes_cli.kanban_db_connect` APIs. The validator reports these imports. That warning is expected for this local plugin, not a claim of public catalog compatibility.
+- A dispatcher can read the authenticated usage slots available in **its own** profile/process, not the accounts of other agents. Use only accounts whose quotas actually apply to the profiles mapped to each runtime. Configure a single authoritative dispatcher profile for a board; multiple dispatchers with inconsistent or isolated observations can report different states.
+
+## Set it up
+
+Place the plugin in the user-plugin directory of each profile whose tools you want to route, and in the dispatcher profile for board scanning. Enable `hermes-budget-guard` in `plugins.enabled`, set `plugins.isolation: in_process` if appropriate, and enable the `budget-guard` toolset where needed. If the host defers tools through tool search, search for `budget_status`. Start with one test board and verify the readings before enabling fallbacks more widely.
+
+## Configuration
+
+Settings go under `plugins.entries.hermes-budget-guard.settings`. All profile/advisor IDs below are placeholders; substitute real profile IDs and valid delegation option values. The Claude provider slug is the real DirectSDK provider identifier, not a credential.
+
+```yaml
+plugins:
+  entries:
+    hermes-budget-guard:
+      settings:
+        enabled_boards: [example-board]
+        profiles:
+          example-builder-a: codex
+          example-builder-b: claude
+          example-local: local
+          example-advisor-a: claude
+          example-advisor-b: codex
+        providers:
+          codex: openai-codex
+          claude: claude-subscription-directsdk-experimental
+        fallback:
+          codex: [example-builder-b, example-local]
+          claude: [example-local]
+        hub_profile: example-hub
+        reserved_profiles: [example-reviewer]
+        profile_models:
+          example-advisor-a: fable
+        advisor_parameter: option
+        advisor_reroute:
+          claude:
+            example-advisor-a: example-advisor-b
+```
+
+`profiles`, `profile_models`, `fallback`, `reserved_profiles`, `advisor_reroute` and `enabled_boards` default to empty. An empty board list means all boards. The default hub is `default`; the default provider map only includes Codex. Advisor options must be recognized by the delegation backend. For Kanban routing, an advisor replacement must also be mapped to a healthy runtime, like any other fallback.
+
+`thresholds` defaults to `watch: 60`, `warn: 75`, `critical: 90`, `exhausted: 100` percent used. Supply all four, strictly increasing. `hysteresis_percent` defaults to 2 points. `window_lengths` defaults to 18,000 seconds for `session` / `current session`, and 604,800 for `weekly` / `current week` / `week`; `… week` uses the `week` default if no exact key exists. `evaluate_every_seconds` defaults to 60 per board, `refresh_min_seconds` to 300 per provider. `notice_title` defaults to `Budget: {runtime} {state}, {left} % {window} left, reset {reset_local}`. Unknown values or invalid setting types use defaults where possible and appear in status warnings.
+
+## Behaviour
+
+- The worst account window sets the runtime state. A model window can raise severity only for matching configured profiles or advisors. The runtime entry shows account state, with effective profile states under `profiles`. A forecast based on time elapsed in the window can raise a state by one level; a reset at or before the current time cannot trigger a forecast. Local runtimes always read `ok`.
+- A `critical` or `exhausted` source may route to a healthy configured fallback. Unmapped or protected profiles do not move. Unknown usage or no healthy fallback leaves the original assignment and adds an explanation to new cards. Neither caller-supplied model/provider pins nor card overrides are rewritten: a pin can still force the original runtime despite the assignee change.
+- The tool hook can rewrite `kanban_create` and the configured Claude advisor option on `delegate_task`. `kanban_request_review` is never touched. CLI and Dashboard create/assign actions bypass the tool hook. The board scan only moves cards still `ready` with their original assignee and no claim. The tick runs **after** the dispatcher spawns work, so a card started in that tick runs to completion. Move comments prevent duplicate moves per episode and returns to previously visited profiles.
+- The board keeps one managed triage notice per runtime for the highest relevant severity, and retires it on recovery. First sight of an unknown runtime seeds the episode without a card; loss of a previously observed state does open one. Do not move a notice out of triage, assign it to work or use it as a dependency. If manually moved into an active lane, it is left alone rather than force-archived. No subscriptions or Desktop notifications are created. The native `plugin` OS-notification API is a Desktop renderer capability, not an API exposed to the Python dispatch tick.
+
+## Privacy and data flow
+
+No plugin-owned network calls, secret configuration or credential-store reads. In a tick, a missing/stale reading can schedule the **Hermes Core** asynchronous refresh. Core handles credentials, provider calls and backoff; Claude's provider may run its CLI. Tool calls do not request refresh. The plugin does not reset quota; provider-reported resets are timestamps only. JSON and board notes omit raw payloads, identities, provider detail text and endpoints. The board stores notice episodes and card IDs, not credentials or complete usage snapshots.
+
+## Troubleshooting
+
+- **Unknown:** Check the provider slug, operator profile, cache process, staleness and `budget_status` warnings. Allow a tick for refresh and another for evaluation. A `cached_account_usage` call in a CLI process does not warm a gateway's cache.
+- **Claude DirectSDK:** Some releases omit structured provenance from the snapshot. When present, `limits[].kind=weekly_scoped` and the model identify scoped windows. With no raw payload, native model scope or a DirectSDK `<Model> week` label supplies that boundary. Explicitly identifiable legacy fallback and out-of-range percentages return `unknown`; no percentages are rescaled. When the provider omits provenance, its modern and legacy account-wide readings cannot always be distinguished. Verify an unexpected 100% against the provider UI before using the reading for operational decisions.
+- **No reroute:** Check `enabled_boards`, whether the target is mapped and healthy, whether the source is protected or pinned, and whether the dispatcher already claimed the card.
+
+## Tests and license
+
+```shell
+python -m pip install coverage==7.18.0
+python -B -m coverage run -m unittest discover -s tests -v
+python -B -m coverage report
+python -B -m coverage xml -o coverage.xml
+```
+
+The unit suite requires only the standard library. `tests/native_hermes_106.py --hermes-src PATH` is a separate offline probe for a prepared Hermes 1.0.6 interpreter. Pass `--site-packages PATH` when using the Windows Store payload with a separate matching interpreter. See [M0](docs/m0.md) for the evidence and its limits.
+
+MIT, see [LICENSE](LICENSE). Not affiliated with or endorsed by Nous Research.

@@ -1,0 +1,26 @@
+"""Board notice policy and presentation without direct Hermes imports."""
+
+from dataclasses import replace
+
+from .config import model_key
+from .routing import describe_window
+from .states import worst
+
+OWNER = 'hermes-budget-guard'
+
+
+def notice_reading(runtime, reading, config):
+    profiles = {p for p, r in config['profiles'].items() if r == runtime}
+    profiles.update(config['advisor_reroute'].get(runtime, {}))
+    models = {model_key(config['profile_models'].get(p)) for p in profiles} - {''}
+    windows = tuple(w for w in reading.windows if w.scope == 'account' or w.model in models)
+    window = worst(windows)
+    return replace(reading, state=window.state, windows=windows) if window else reading
+
+
+def notice_text(runtime, reading, config):
+    left, window, reset = describe_window(reading)
+    title = config['notice_title'].format(runtime=runtime, state=reading.state, left=left,
+                                          window=window, reset_local=reset)
+    body = f'Budget guard: {runtime} is {reading.state}. This triage card is informational.'
+    return title, body

@@ -73,14 +73,17 @@ def _scoped_models(limits):
             continue
         scope = item.get('scope')
         if isinstance(scope, dict):
-            models.add(model_key(scope.get('model')))
-    return models
+            model = scope.get('model')
+            if isinstance(model, dict):
+                model = model.get('display_name')
+            models.add(model_key(model))
+    return models - {''}
 
 
-def _scope(window, models):
+def _scope(window, models, infer):
     family, _, suffix = window.label.lower().rpartition(' ')
     family = family if suffix == 'week' and slug(family) else ''
-    scoped = window.scope == 'model' or family in models
+    scoped = window.scope == 'model' or family in models or (infer and family not in ('', 'current'))
     return ('model', family) if scoped else ('account', '')
 
 
@@ -90,8 +93,8 @@ def _length(label, config):
     return lengths.get(key, lengths.get('week') if key.endswith(' week') else None)
 
 
-def _window(window, models, config, now, history):
-    scope, family = _scope(window, models)
+def _window(window, models, infer, config, now, history):
+    scope, family = _scope(window, models, infer)
     label = f'{family.title()} week' if family else LABELS.get(window.label.lower(), 'Other window')
     key = (scope, family, window.label.lower())
     reset = utc(window.reset_at)
@@ -108,7 +111,8 @@ def _limits(snapshot):
 
 
 def _unreliable(snapshot, limits):
-    return snapshot.source in ('oauth_usage_api', 'claude_code_get_usage') and limits is None
+    return snapshot.source == 'oauth_usage_api' or (
+        snapshot.source == 'claude_code_get_usage' and snapshot.raw is not None and limits is None)
 
 
 def _known_reading(provider, snapshot, config, now, history):
@@ -116,6 +120,7 @@ def _known_reading(provider, snapshot, config, now, history):
     if _unreliable(snapshot, limits):
         return Reading('unknown', provider, utc(snapshot.fetched_at), warnings=('Unreliable usage source.',))
     models = _scoped_models(limits)
+    infer = snapshot.source == 'claude_code_get_usage' and snapshot.raw is None
     windows, next_history = [], {}
     for window in snapshot.windows:
         value = window.used_percent
@@ -123,7 +128,7 @@ def _known_reading(provider, snapshot, config, now, history):
             continue
         if not number(value) or not 0 <= value <= 100:
             return Reading('unknown', provider, utc(snapshot.fetched_at), warnings=('Invalid usage percentage.',))
-        key, level, normalized = _window(window, models, config, now, history)
+        key, level, normalized = _window(window, models, infer, config, now, history)
         next_history[key] = level
         windows.append(normalized)
     history.clear()
