@@ -163,7 +163,7 @@ def inert_notice_probe(kb, conn, notices, dispatch_once):
     for card in notices:
         assert kb.get_task(conn, card.id) == card
         assert not kb.list_runs(conn, card.id)
-        events = [r[0] for r in conn.execute('SELECT kind FROM task_events WHERE task_id = ?', (card.id,))]
+        events = [r[0] for r in conn.execute('SELECT kind FROM task_events WHERE task_id = ? ORDER BY id', (card.id,))]
         assert events == ['created', 'blocked'], events
     print('Notices: unchanged in auto-decompose, specify and spawn-enabled dispatch with default assignee; zero runs.')
 
@@ -230,6 +230,41 @@ def kanban_probe():
     print('Review protection: native create parents and later tool links held review assignments; parent runtime excluded for build.')
 
 
+def notice_retirement_probe():
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_boards import create_board
+
+    from budget_guard.config import load
+    from budget_guard.kanban import open_board
+    from budget_guard.states import Reading
+
+    slug = 'notice-retirement'
+    create_board(slug)
+    config = load({'hub_profile': 'default'}.get)
+    with open_board(slug) as board:
+        def status_of(card):
+            task = kb.get_task(board.conn, card)
+            assert task is not None
+            return task.status
+
+        runtimes = ('codex', 'claude', 'local')
+        board.apply(config, dict.fromkeys(runtimes, Reading('warn')))
+        cards = dict(board.conn.execute('SELECT runtime, card_id FROM budget_guard_notices'))
+        reblocked, claimed, untouched = (cards[runtime] for runtime in runtimes)
+        assert kb.unblock_task(board.conn, reblocked)
+        assert status_of(reblocked) == 'ready'
+        assert kb.block_task(board.conn, reblocked, kind='needs_input')
+        assert not kb.list_runs(board.conn, reblocked)
+        assert kb.unblock_task(board.conn, claimed)
+        assert kb.claim_task(board.conn, claimed, claimer='probe')
+        assert kb.block_task(board.conn, claimed, reason='Fixture run blocked', kind='needs_input')
+        assert len(kb.list_runs(board.conn, claimed)) == 1
+        assert [status_of(reblocked), status_of(claimed), status_of(untouched)] == ['blocked'] * 3
+        board.apply(config, dict.fromkeys(runtimes, Reading('ok')))
+        assert [status_of(reblocked), status_of(claimed), status_of(untouched)] == ['blocked', 'blocked', 'archived']
+    print('Notice retirement: native operator reblock and blocked run preserved; untouched blocked notice archived.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--hermes-src', type=Path, required=True)
@@ -285,6 +320,8 @@ def main():
         if args.site_packages:
             child.extend(('--site-packages', str(args.site_packages.resolve())))
         subprocess.run(child, check=True, timeout=30)
+        sys.path.insert(0, str(stage))
+        notice_retirement_probe()
         if args.official_plugins:
             delegation_probe(args.official_plugins.resolve())
         from hermes_cli.plugins_cmd_catalog import cmd_validate

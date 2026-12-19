@@ -30,10 +30,15 @@ class FixtureBoard:
                            (kwargs['title'], kwargs['body'], 'triage' if kwargs.get('triage') else kwargs['initial_status'],
                             kwargs['assignee'], kwargs['created_by'],
                             kwargs['tenant'], kwargs['idempotency_key']))
-        return cur.lastrowid
+        card = cur.lastrowid
+        self._append_event(conn, card, 'created', {'assignee': kwargs['assignee']})
+        if kwargs['initial_status'] == 'blocked':
+            self._append_event(conn, card, 'blocked', {'reason': 'initial_status'})
+        return card
 
-    def _append_event(self, conn, task, kind, _payload):
-        conn.execute('INSERT INTO events VALUES (?, ?)', (task, kind))
+    def _append_event(self, conn, task, kind, payload):
+        conn.execute('INSERT INTO task_events (task_id, kind, payload) VALUES (?, ?, ?)',
+                     (task, kind, json.dumps(payload)))
 
     def notify_task_updated(self, _conn, _task, _fields, *, board):
         pass
@@ -53,10 +58,11 @@ class BoardTests(unittest.TestCase):
         self.config = load(dict(profiles={'builder-a': 'codex', 'local-a': 'local'},
                                 hub_profile='hub', fallback={'codex': ['local-a']}).get)
         with self.connect(None) as conn:
-            conn.executescript('''CREATE TABLE tasks (id INTEGER PRIMARY KEY, title, body, status, assignee,
+            conn.executescript('''CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title, body, status, assignee,
                                      created_by, tenant, idempotency_key, claim_lock, consecutive_failures,
                                      last_failure_error);
-                                  CREATE TABLE events (task, kind);
+                                  CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, kind, payload);
+                                  CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT);
                                   CREATE TABLE comments (task, author, body);
                                   CREATE TABLE task_links (parent_id, child_id, PRIMARY KEY (parent_id, child_id));''')
 
@@ -289,7 +295,7 @@ class BoardTests(unittest.TestCase):
                   self.assertRaises(RuntimeError)):
                 board._move(ready, readings, self.config, 'codex:1')
             self.assertEqual('builder-a', conn.execute('SELECT assignee FROM tasks').fetchone()[0])
-            self.assertEqual(0, conn.execute('SELECT COUNT(*) FROM events').fetchone()[0])
+            self.assertEqual(0, conn.execute('SELECT COUNT(*) FROM task_events').fetchone()[0])
 
     def test_moves_skip_owned_cards_and_never_return_to_old_profiles(self):
         from budget_guard.kanban import Board
@@ -338,6 +344,40 @@ class BoardTests(unittest.TestCase):
             board.apply(self.config, {'codex': Reading('ok')})
             self.assertEqual(['running', 'archived'], [r[0] for r in conn.execute('SELECT status FROM tasks ORDER BY id')])
             self.assertEqual(('ok', 5), tuple(conn.execute('SELECT state, episode FROM budget_guard_notices').fetchone()))
+
+    def test_only_notices_with_original_block_and_no_run_are_archived(self):
+        from budget_guard.kanban import Board
+
+        core = FixtureBoard()
+        cases = {'reblocked': 'blocked', 'reassigned': 'blocked', 'run': 'blocked',
+                 'missing_initial_block': 'blocked', 'untouched': 'archived', 'commented': 'archived'}
+        with self.connect(None) as conn:
+            Board(core, conn, 'test').apply(self.config, dict.fromkeys(cases, Reading('warn')))
+            cards = dict(conn.execute('SELECT runtime, card_id FROM budget_guard_notices'))
+            with conn:
+                card = cards['reblocked']
+                conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (card,))
+                core._append_event(conn, card, 'unblocked', None)
+                conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (card,))
+                core._append_event(conn, card, 'blocked', {'reason': 'operator decision'})
+                card = cards['reassigned']
+                for profile in ('operator', 'hub'):
+                    conn.execute('UPDATE tasks SET assignee = ? WHERE id = ?', (profile, card))
+                    core._append_event(conn, card, 'assigned', {'assignee': profile})
+                conn.execute('INSERT INTO task_runs (task_id) VALUES (?)', (cards['run'],))
+                conn.execute("DELETE FROM task_events WHERE task_id = ? AND kind = 'blocked'",
+                             (cards['missing_initial_block'],))
+                core._append_event(conn, cards['commented'], 'commented', {'len': 12})
+
+        with self.connect(None) as conn:
+            Board(core, conn, 'test').apply(self.config, dict.fromkeys(cases, Reading('ok')))
+            for runtime, expected in cases.items():
+                with self.subTest(runtime=runtime):
+                    card = cards[runtime]
+                    self.assertEqual(expected, conn.execute('SELECT status FROM tasks WHERE id = ?', (card,)).fetchone()[0])
+                    archives = conn.execute("SELECT kind FROM task_events WHERE task_id = ? AND kind = 'archived'",
+                                            (card,)).fetchall()
+                    self.assertEqual(int(expected == 'archived'), len(archives))
 
     def test_alternating_fresh_and_stale_cache_keeps_one_episode(self):
         from budget_guard.kanban import Board
@@ -408,7 +448,9 @@ class BoardTests(unittest.TestCase):
                 runtime TEXT PRIMARY KEY, state TEXT NOT NULL, episode INTEGER NOT NULL, card_id TEXT);
                 INSERT INTO budget_guard_notices VALUES ('codex', 'exhausted', 4, '1');
                 INSERT INTO tasks (id, status, created_by, tenant)
-                    VALUES (1, 'blocked', 'hermes-budget-guard', 'hermes-budget-guard');''')
+                    VALUES (1, 'blocked', 'hermes-budget-guard', 'hermes-budget-guard');
+                INSERT INTO task_events (task_id, kind, payload) VALUES
+                    (1, 'created', '{}'), (1, 'blocked', '{"reason":"initial_status"}');''')
             Board(FixtureBoard(), conn, 'test').apply(self.config, {'codex': Reading('unknown', cache_gap=True)})
             row = conn.execute('SELECT state, episode FROM budget_guard_notices').fetchone()
             self.assertEqual(('unknown', 5), tuple(row))

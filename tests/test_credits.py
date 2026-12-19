@@ -82,6 +82,19 @@ class CreditTests(unittest.TestCase):
             self.assertIn('5000.000000000001' if runtime == 'codex' else '8000', body)
             self.assertNotIn('private', body)
 
+    def test_runtime_status_excludes_model_exhaustion_but_keeps_all_windows(self):
+        mixed = snapshot({'credits': CREDITS}, percent=40)
+        mixed.windows.append(SimpleNamespace(label='Fixture week', scope='model', used_percent=100, reset_at=None))
+        core = Mock(cached_account_usage=lambda _: mixed, snapshot_is_stale=lambda _: False)
+        for bindings, builder_state in (({}, 'ok'), ({'builder-b': 'fixture'}, 'on_credits')):
+            with self.subTest(bindings=bindings):
+                config = settings(profiles={'builder-a': 'codex', 'builder-b': 'codex'}, profile_models=bindings)
+                status = json.loads(status_json(Usage(config, cache=lambda: core), NOW))['runtimes']['codex']
+                self.assertEqual('ok', status['state'])
+                self.assertEqual({'builder-a': 'ok', 'builder-b': builder_state}, status['profiles'])
+                self.assertEqual([('account', 40, 'ok'), ('model', 100, 'exhausted')],
+                                 [(w['scope'], w['used_percent'], w['state']) for w in status['windows']])
+
     def test_claude_absent_or_invalid_data_warns_without_repeating_provider_text(self):
         for raw in (None, {}, {'extra_usage': []}, {'extra_usage': {'is_enabled': 1}},
                     {'extra_usage': {'is_enabled': True, 'currency': 'private account'}},
