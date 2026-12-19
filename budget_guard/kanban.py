@@ -49,6 +49,10 @@ def _window_from_json(window):
     return Window(**(window | {'reset_at': datetime.fromisoformat(reset) if reset else None}))
 
 
+def _slate_reading(state, provider, windows, credits=None):
+    return Reading(state, provider, windows=tuple(map(_window_from_json, windows)), credits=credits)
+
+
 def _readonly_board(board):
     from hermes_cli import kanban_db
 
@@ -73,8 +77,8 @@ def read_board_readings(board, config, now):
             row = conn.execute('SELECT evaluated_at, payload FROM budget_guard_readings WHERE slot = 1').fetchone()
         if row is None or not _live_stamp(row[0], now):
             return {}
-        return {runtime: Reading(state, provider, windows=tuple(map(_window_from_json, windows)))
-                for runtime, (state, provider, fetched_at, windows) in json.loads(row[1]).items()
+        return {runtime: _slate_reading(state, provider, windows, *credits)
+                for runtime, (state, provider, fetched_at, windows, *credits) in json.loads(row[1]).items()
                 if provider == config['providers'].get(runtime)
                 and (fetched_at is None or _live_stamp(fetched_at, now))}
     except (ImportError, OSError, sqlite3.Error, AttributeError, KeyError, TypeError, ValueError):
@@ -84,7 +88,7 @@ def read_board_readings(board, config, now):
 def _serialize(readings):
     return json.dumps({runtime: (reading.state, reading.provider,
                                  reading.fetched_at.timestamp() if reading.windows and reading.fetched_at else None,
-                                 [asdict(window) for window in reading.windows])
+                                 [asdict(window) for window in reading.windows], reading.credits)
                        for runtime, reading in readings.items()}, default=datetime.isoformat)
 
 
@@ -113,7 +117,7 @@ class Board:
         for profile, runtime in config['profiles'].items():
             reading = profile_reading(profile, readings, config)
             warnings = forecast_warnings(reading)
-            if not config.protected(profile) and (routing_state(reading, config) in LIMITED or warnings):
+            if not config.protected(profile) and (routing_state(reading, config, runtime) in LIMITED or warnings):
                 for task in self.core.list_tasks(self.conn, status='ready', assignee=profile):
                     self._move(task, readings, config, f'{runtime}:{episodes[runtime]}', warnings)
 
@@ -168,7 +172,7 @@ class Board:
         # core create_task checks idempotency keys across the entire board.
         return self.core.create_task(self.conn, title=title, body=body, assignee=config['hub_profile'],
                                      created_by=OWNER, tenant=OWNER, workspace_kind='scratch',
-                                     triage=True, initial_status='running', board=self.slug,
+                                     initial_status='blocked', board=self.slug,
                                      idempotency_key=f'{OWNER}:{runtime}:{episode}:{uuid4().hex}')
 
     def _retire(self, card):
@@ -177,8 +181,8 @@ class Board:
         row = self.conn.execute('SELECT status FROM tasks WHERE id = ? AND tenant = ? AND created_by = ?',
                                 (card, OWNER, OWNER)).fetchone()
         # Native archive_task cannot nest and may terminate a running worker.
-        # Only untouched triage notices may be retired by the plugin.
-        if row is not None and row['status'] == 'triage':
+        # Leave notices moved out of the informational lane to the operator.
+        if row is not None and row['status'] == 'blocked':
             self.conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (card,))
             self.core._append_event(self.conn, card, 'archived', None)
 

@@ -20,6 +20,7 @@ DEFAULTS = {
     'advisor_reroute': {}, 'refresh_min_seconds': 300, 'evaluate_every_seconds': 60,
     'hysteresis_percent': 2, 'enabled_boards': [], 'notice_title': TITLE,
     'profile_models': {}, 'review_patterns': REVIEW_PATTERNS, 'forecast_mode': 'warn',
+    'credits_mode': dict.fromkeys(RUNTIMES, 'never'), 'credits_reserve': 5000,
 }
 
 
@@ -92,6 +93,7 @@ MAPPINGS = {
     'profiles': (slug, runtime), 'providers': (runtime, slug), 'fallback': (runtime, slug_list),
     'window_lengths': (window_label, positive_int), 'advisor_reroute': (runtime, advisor_map),
     'profile_models': (slug, model),
+    'credits_mode': (runtime, lambda value: value in ('use', 'reserve', 'never')),
 }
 VALIDATORS = {
     'thresholds': thresholds, 'hub_profile': slug, 'reserved_profiles': slug_list,
@@ -100,6 +102,7 @@ VALIDATORS = {
     'hysteresis_percent': lambda v: number(v) and 0 <= v <= 100, 'notice_title': title,
     'review_patterns': review_patterns,
     'forecast_mode': lambda value: value in ('warn', 'raise'),
+    'credits_reserve': lambda value: number(value) and value >= 0,
 }
 
 

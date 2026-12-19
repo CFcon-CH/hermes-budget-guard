@@ -6,6 +6,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 
 from .errors import is_host_shutdown
+from .routing import display_state
 from .states import forecast_warnings
 
 LOG = logging.getLogger(__name__)
@@ -17,11 +18,11 @@ def _iso(value):
     return value.isoformat() if value is not None else None
 
 
-def _reading_payload(reading, profiles):
+def _reading_payload(reading, state, profiles):
     windows = [asdict(window) | {'reset_at': _iso(window.reset_at)} for window in reading.windows]
-    return {'state': reading.state, 'provider': reading.provider, 'fetched_at': _iso(reading.fetched_at),
+    return {'state': state, 'provider': reading.provider, 'fetched_at': _iso(reading.fetched_at),
             'stale': reading.stale, 'windows': windows, 'warnings': reading.warnings + forecast_warnings(reading),
-            'profiles': profiles}
+            'profiles': profiles, 'credits': reading.credits}
 
 
 def status_json(usage, now):
@@ -29,9 +30,9 @@ def status_json(usage, now):
     try:
         runtimes = {}
         for runtime, reading in usage.evaluate(now).items():
-            profiles = {p: reading.for_model(config['profile_models'].get(p)).state
+            profiles = {p: display_state(runtime, reading.for_model(config['profile_models'].get(p)), config)
                         for p, r in config['profiles'].items() if r == runtime}
-            runtimes[runtime] = _reading_payload(reading, profiles)
+            runtimes[runtime] = _reading_payload(reading, display_state(runtime, reading, config), profiles)
         return json.dumps({'evaluated_at': _iso(now), 'runtimes': runtimes, 'warnings': config.warnings})
     except (Exception, SystemExit) as error:
         if is_host_shutdown(error):

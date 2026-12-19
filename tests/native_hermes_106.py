@@ -63,7 +63,10 @@ def usage_probe(home):
     now = datetime.now(UTC)
     fixtures = {
         PROVIDERS[0]: usage.AccountUsageSnapshot(PROVIDERS[0], 'usage_api', now, windows=(
-            usage.AccountUsageWindow('Weekly', 95, reset_at=now + timedelta(days=3)),)),
+            usage.AccountUsageWindow('Weekly', 95, reset_at=now + timedelta(days=3)),),
+            raw={'credits': {'has_credits': True, 'unlimited': False, 'overage_limit_reached': False,
+                             'balance': '5500.125', 'approx_local_messages': [11, 23],
+                             'approx_cloud_messages': [3, 7]}}),
         PROVIDERS[1]: usage.AccountUsageSnapshot(PROVIDERS[1], 'claude_code_get_usage', now, windows=(
             usage.AccountUsageWindow('Current week', 62), usage.AccountUsageWindow('Fable week', 95))),
     }
@@ -84,7 +87,9 @@ def usage_probe(home):
     assert all(cache.cached_account_usage(p) is fixtures[p] for p in PROVIDERS)
     with patch.dict(os.environ, {'HERMES_HOME': str(home.parent / 'other-profile')}):
         assert all(cache.cached_account_usage(p) is None for p in PROVIDERS)
-    assert cache.cached_account_usage(PROVIDERS[0]) is fixtures[PROVIDERS[0]]
+    codex = cache.cached_account_usage(PROVIDERS[0])
+    assert codex is not None and codex is fixtures[PROVIDERS[0]]
+    assert codex.raw is not None and codex.raw['credits']['balance'] == '5500.125'
     print('Usage: same-process async refresh populated both test slots; other profile empty; refresh deduplicated.',
           flush=True)
 
@@ -128,6 +133,41 @@ def review_fixtures(kb, conn, tools):
     return (created['task_id'], linked), runtime_only
 
 
+def inert_notice_probe(kb, conn, notices, dispatch_once):
+    from gateway.kanban_watchers_dispatcher import (
+        _KanbanDispatcher,
+        _resolve_dispatcher_settings,
+    )
+    from hermes_cli import kanban_decompose, kanban_specify
+
+    assert len(notices) == 2
+    assert {c.status for c in notices} == {'blocked'}, notices
+    assert any('projected full before reset' in (c.body or '') for c in notices), notices
+    assert any('5500.125' in (c.body or '') for c in notices), notices
+    triage = kb.create_task(conn, title='Triage control', assignee='default', triage=True, board=BOARD)
+    dispatcher = _KanbanDispatcher(kb, _resolve_dispatcher_settings({}, kb))
+    reply = ('{"fanout": false, "title": "Specified control", "body": "Fixture work", "assignee": "default"}', '')
+    with patch.object(kanban_decompose, '_call_aux', return_value=reply) as auxiliary:
+        assert dispatcher.auto_decompose_tick(10) == 1
+        assert [call.args[1] for call in auxiliary.call_args_list] == [triage]
+    with patch.object(kanban_specify, '_call_aux', side_effect=AssertionError('Notice reached auxiliary model')):
+        assert not kanban_specify.list_triage_ids()
+        assert all(not kanban_specify.specify_task(card.id).ok for card in notices)
+
+    unassigned = kb.create_task(conn, title='Default assignee control', board=BOARD)
+    with patch('hermes_cli.kanban_db_dispatch._profile_exists_fn', return_value=lambda name: name == 'default'):
+        # Only the OS spawn is replaced; real claims create runs.
+        result = dispatch_once(conn, board=BOARD, max_spawn=10, max_in_progress=20, reconcile_orphans=False,
+                               default_assignee='default', spawn_fn=lambda *_args, **_kwargs: None)
+    assert {task_id for task_id, _, _ in result.spawned} == {triage, unassigned}, result
+    for card in notices:
+        assert kb.get_task(conn, card.id) == card
+        assert not kb.list_runs(conn, card.id)
+        events = [r[0] for r in conn.execute('SELECT kind FROM task_events WHERE task_id = ?', (card.id,))]
+        assert events == ['created', 'blocked'], events
+    print('Notices: unchanged in auto-decompose, specify and spawn-enabled dispatch with default assignee; zero runs.')
+
+
 def kanban_probe():
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as db
@@ -144,7 +184,9 @@ def kanban_probe():
     raw = registry.dispatch('budget_status', {})
     status = json.loads(raw) if isinstance(raw, str) else raw
     assert status['runtimes']['codex']['state'] == 'critical', status
-    assert 'projected full before reset' in status['runtimes']['codex']['warnings'][0], status
+    assert any('projected full before reset' in warning for warning in status['runtimes']['codex']['warnings']), status
+    assert status['runtimes']['codex']['credits']['balance'] == '5500.125', status
+    assert status['runtimes']['claude']['credits'] is None, status
     assert status['runtimes']['claude']['state'] == 'watch', status
     assert status['runtimes']['claude']['profiles']['advisor-a'] == 'critical', status
     assert status['runtimes']['local']['state'] == 'ok', status
@@ -182,14 +224,9 @@ def kanban_probe():
             assert [c.body for c in kb.list_comments(conn, card)] == ['[budget-guard] review work, not rerouted']
         child = kb.get_task(conn, runtime_only)
         assert child is not None and child.assignee == 'local-a'
-        notices = kb.list_tasks(conn, tenant='hermes-budget-guard')
-        assert len(notices) == 2 and {c.status for c in notices} == {'triage'}, notices
-        assert any('projected full before reset' in (c.body or '') for c in notices), notices
-        blocked = kb.create_task(conn, title='Notification fixture', initial_status='blocked', board=BOARD)
-        event_kinds = [r[0] for r in conn.execute('SELECT kind FROM task_events WHERE task_id = ?', (blocked,))]
-        assert event_kinds == ['created', 'blocked'], event_kinds
+        inert_notice_probe(kb, conn, kb.list_tasks(conn, tenant='hermes-budget-guard'), dispatch_once)
         assert conn.execute('SELECT count(*) FROM kanban_notify_subs').fetchone()[0] == 0
-    print('Dispatch tick: ready moved; running/review unchanged; triage notices; blocked emits created + blocked without subscriptions.')
+    print('Dispatch tick: ready moved; running/review unchanged; no notice subscriptions.')
     print('Review protection: native create parents and later tool links held review assignments; parent runtime excluded for build.')
 
 
