@@ -32,7 +32,8 @@ def status_json(usage, now):
         for runtime, reading in usage.evaluate(now).items():
             profiles = {p: display_state(runtime, reading.for_model(config['profile_models'].get(p)), config)
                         for p, r in config['profiles'].items() if r == runtime}
-            runtimes[runtime] = _reading_payload(reading, display_state(runtime, reading, config), profiles)
+            account_state = display_state(runtime, reading.for_model(None), config)
+            runtimes[runtime] = _reading_payload(reading, account_state, profiles)
         return json.dumps({'evaluated_at': _iso(now), 'runtimes': runtimes, 'warnings': config.warnings})
     except (Exception, SystemExit) as error:
         if is_host_shutdown(error):

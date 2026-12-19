@@ -178,12 +178,19 @@ class Board:
     def _retire(self, card):
         if card is None:
             return
-        row = self.conn.execute('SELECT status FROM tasks WHERE id = ? AND tenant = ? AND created_by = ?',
-                                (card, OWNER, OWNER)).fetchone()
         # Native archive_task cannot nest and may terminate a running worker.
-        # Leave notices moved out of the informational lane to the operator.
-        if row is not None and row['status'] == 'blocked':
-            self.conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (card,))
+        # Only creation, the original block, and comments are compatible with
+        # retaining ownership. Reassignments and unblock/reblock cycles are not.
+        cur = self.conn.execute('''UPDATE tasks SET status = 'archived'
+            WHERE id = ? AND tenant = ? AND created_by = ? AND status = 'blocked' AND claim_lock IS NULL
+              AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id)
+              AND EXISTS (
+                  SELECT COUNT(*) FROM task_events
+                  WHERE task_id = tasks.id AND kind NOT IN ('created', 'commented')
+                  HAVING COUNT(*) = 1 AND MAX(CASE WHEN kind = 'blocked' AND json_valid(payload)
+                                                  THEN json_extract(payload, '$.reason') END) = 'initial_status'
+              )''', (card, OWNER, OWNER))
+        if cur.rowcount:
             self.core._append_event(self.conn, card, 'archived', None)
 
     def _move_history(self, task_id, episode):
