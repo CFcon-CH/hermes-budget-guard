@@ -70,7 +70,8 @@ class Guard:
             if profile not in self.config['profiles'] or self.config.protected(profile):
                 return None
             reading = profile_reading(profile, readings, self.config)
-            return self._annotate(body, REVIEW_NOTE) if routing_state(reading, self.config) in LIMITED else None
+            state = routing_state(reading, self.config, self.config['profiles'][profile])
+            return self._annotate(body, REVIEW_NOTE) if state in LIMITED else None
         decision = choose_target(profile, readings, self.config,
                                  parents=read_parent_assignees(board, parents))
         notes = list(forecast_warnings(decision.reading))

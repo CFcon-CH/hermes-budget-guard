@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 
 from .config import LEVELS
+from .credits import can_use_credits
 from .states import Reading, severity, worst
 
 LIMITED = ('critical', 'exhausted')
@@ -33,12 +34,47 @@ def is_review(title, body, linked, config):
                for pattern in config['review_patterns'] for text in texts)
 
 
-def routing_state(reading, config):
+def routing_state(reading, config, runtime=None):
     if not reading.windows:
         return reading.state
     # Display states can reflect a forecast or hysteresis. Only measured use can route work.
     percent = max(w.used_percent for w in reading.windows)
-    return LEVELS[severity(percent, config)]
+    state = LEVELS[severity(percent, config)]
+    if state == 'exhausted' and config['credits_mode'].get(runtime) == 'use' and can_use_credits(runtime, reading, config):
+        return 'on_credits'
+    return state
+
+
+def display_state(runtime, reading, config):
+    return 'on_credits' if routing_state(reading, config, runtime) == 'on_credits' else reading.state
+
+
+def _reserved_credits(runtime, state, reading, config):
+    return state == 'exhausted' and config['credits_mode'].get(runtime) == 'reserve' and can_use_credits(runtime, reading, config)
+
+
+def _candidate_profiles(profile, runtime, config, excluded, parents):
+    preferred = config['advisor_reroute'].get(runtime, {}).get(profile)
+    candidates = ([preferred] if preferred else []) + config['fallback'].get(runtime, [])
+    parent_runtimes = {config['profiles'].get(parent) for parent in parents}
+    for target in candidates:
+        if target == profile or target in excluded or config.protected(target):
+            continue
+        target_runtime = config['profiles'].get(target)
+        if target_runtime not in parent_runtimes:
+            yield target, target_runtime
+
+
+def _fallback(profile, runtime, readings, config, excluded, parents):
+    reserve_target = None
+    for target, target_runtime in _candidate_profiles(profile, runtime, config, excluded, parents):
+        reading = profile_reading(target, readings, config)
+        state = routing_state(reading, config, target_runtime)
+        if state in HEALTHY or state == 'on_credits':
+            return target, None
+        if reserve_target is None and _reserved_credits(target_runtime, state, reading, config):
+            reserve_target = target
+    return None, reserve_target
 
 
 def choose_target(profile, readings, config, excluded=(), *, parents=()):
@@ -46,21 +82,18 @@ def choose_target(profile, readings, config, excluded=(), *, parents=()):
     if runtime is None or config.protected(profile):
         return Decision()
     reading = profile_reading(profile, readings, config)
-    state = routing_state(reading, config)
+    state = routing_state(reading, config, runtime)
     if state == 'unknown':
         return Decision(warning='usage unknown; assignment unchanged', reading=reading)
     if state not in LIMITED:
         return Decision(reading=reading)
-    preferred = config['advisor_reroute'].get(runtime, {}).get(profile)
-    candidates = ([preferred] if preferred else []) + config['fallback'].get(runtime, [])
-    parent_runtimes = {config['profiles'].get(parent) for parent in parents}
-    for target in candidates:
-        if target == profile or target in excluded or config.protected(target):
-            continue
-        if config['profiles'].get(target) in parent_runtimes:
-            continue
-        if routing_state(profile_reading(target, readings, config), config) in HEALTHY:
-            return Decision(target=target, reading=reading)
+    target, reserve = _fallback(profile, runtime, readings, config, excluded, parents)
+    if target:
+        return Decision(target=target, reading=reading)
+    if _reserved_credits(runtime, state, reading, config):
+        return Decision(reading=reading)
+    if reserve:
+        return Decision(target=reserve, reading=reading)
     return Decision(warning='no available fallback; assignment unchanged', reading=reading)
 
 

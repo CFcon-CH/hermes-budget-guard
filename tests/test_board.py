@@ -27,7 +27,8 @@ class FixtureBoard:
     def create_task(self, conn, **kwargs):
         cur = conn.execute('INSERT INTO tasks (title, body, status, assignee, created_by, tenant, idempotency_key)'
                            ' VALUES (?, ?, ?, ?, ?, ?, ?)',
-                           (kwargs['title'], kwargs['body'], 'triage', kwargs['assignee'], kwargs['created_by'],
+                           (kwargs['title'], kwargs['body'], 'triage' if kwargs.get('triage') else kwargs['initial_status'],
+                            kwargs['assignee'], kwargs['created_by'],
                             kwargs['tenant'], kwargs['idempotency_key']))
         return cur.lastrowid
 
@@ -79,7 +80,7 @@ class BoardTests(unittest.TestCase):
             self.assertEqual([None, None], list(pool.map(tick, ['critical', 'critical'])))
         with self.connect(None) as conn:
             rows = conn.execute('SELECT status, assignee FROM tasks').fetchall()
-            self.assertEqual([('triage', 'hub')], [tuple(row) for row in rows])
+            self.assertEqual([('blocked', 'hub')], [tuple(row) for row in rows])
         tick('unknown')
         tick('unknown')
         tick('ok')
@@ -178,7 +179,7 @@ class BoardTests(unittest.TestCase):
             self.assertEqual({'body': f'[budget-guard] {expected}'}, result['args'])
             self.assertEqual('builder-a', conn.execute('SELECT assignee FROM tasks WHERE id = 1').fetchone()[0])
             self.assertEqual([f'[budget-guard] {expected}'], [r[0] for r in conn.execute('SELECT body FROM comments')])
-            notice, = conn.execute("SELECT body FROM tasks WHERE status = 'triage'")
+            notice, = conn.execute("SELECT body FROM tasks WHERE status = 'blocked'")
             self.assertIn(expected, notice[0])
             window.reset_at = now + timedelta(hours=1)
             board.apply(self.config, usage.evaluate(now), now)
@@ -330,9 +331,9 @@ class BoardTests(unittest.TestCase):
                 conn.execute("UPDATE tasks SET status = 'running'")
             board.apply(self.config, {'codex': Reading('critical')})
             board.apply(self.config, {'codex': Reading('critical')})
-            self.assertEqual(['running', 'triage'], [r[0] for r in conn.execute('SELECT status FROM tasks ORDER BY id')])
+            self.assertEqual(['running', 'blocked'], [r[0] for r in conn.execute('SELECT status FROM tasks ORDER BY id')])
             with conn:
-                conn.execute("DELETE FROM tasks WHERE status = 'triage'")
+                conn.execute("DELETE FROM tasks WHERE status = 'blocked'")
             board.apply(self.config, {'codex': Reading('exhausted')})
             board.apply(self.config, {'codex': Reading('ok')})
             self.assertEqual(['running', 'archived'], [r[0] for r in conn.execute('SELECT status FROM tasks ORDER BY id')])
@@ -355,7 +356,7 @@ class BoardTests(unittest.TestCase):
                 readings = Usage(self.config, cache=lambda: core).evaluate(now)
                 self.assertEqual(expected, readings['codex'].state)
                 board.apply(self.config, readings)
-            self.assertEqual(['triage'], [r[0] for r in conn.execute('SELECT status FROM tasks')])
+            self.assertEqual(['blocked'], [r[0] for r in conn.execute('SELECT status FROM tasks')])
             row = conn.execute("SELECT state, episode FROM budget_guard_notices WHERE runtime = 'codex'").fetchone()
             self.assertEqual(('critical', 1), tuple(row))
 
@@ -384,17 +385,17 @@ class BoardTests(unittest.TestCase):
         tick(last_known + timedelta(seconds=1), unavailable)
         tick(last_known + deadline - timedelta(seconds=1), None)
         with self.connect(None) as conn:
-            self.assertEqual(['triage'], [r[0] for r in conn.execute('SELECT status FROM tasks')])
+            self.assertEqual(['blocked'], [r[0] for r in conn.execute('SELECT status FROM tasks')])
             row = conn.execute("SELECT state, episode FROM budget_guard_notices WHERE runtime = 'codex'").fetchone()
             self.assertEqual(('critical', 1), tuple(row))
         tick(last_known + deadline, unavailable)
         with self.connect(None) as conn:
-            self.assertEqual(['archived', 'triage'], [r[0] for r in conn.execute('SELECT status FROM tasks ORDER BY id')])
+            self.assertEqual(['archived', 'blocked'], [r[0] for r in conn.execute('SELECT status FROM tasks ORDER BY id')])
         for hour in range(1, 13):
             tick(last_known + timedelta(hours=hour), unavailable if hour <= 6 else None)
         with self.connect(None) as conn:
             rows = conn.execute('SELECT status, title FROM tasks ORDER BY id').fetchall()
-            self.assertEqual(['archived', 'triage'], [r['status'] for r in rows])
+            self.assertEqual(['archived', 'blocked'], [r['status'] for r in rows])
             self.assertIn('codex unknown', rows[1]['title'])
             row = conn.execute("SELECT state, episode FROM budget_guard_notices WHERE runtime = 'codex'").fetchone()
             self.assertEqual(('unknown', 2), tuple(row))
@@ -407,11 +408,11 @@ class BoardTests(unittest.TestCase):
                 runtime TEXT PRIMARY KEY, state TEXT NOT NULL, episode INTEGER NOT NULL, card_id TEXT);
                 INSERT INTO budget_guard_notices VALUES ('codex', 'exhausted', 4, '1');
                 INSERT INTO tasks (id, status, created_by, tenant)
-                    VALUES (1, 'triage', 'hermes-budget-guard', 'hermes-budget-guard');''')
+                    VALUES (1, 'blocked', 'hermes-budget-guard', 'hermes-budget-guard');''')
             Board(FixtureBoard(), conn, 'test').apply(self.config, {'codex': Reading('unknown', cache_gap=True)})
             row = conn.execute('SELECT state, episode FROM budget_guard_notices').fetchone()
             self.assertEqual(('unknown', 5), tuple(row))
-            self.assertEqual(['archived', 'triage'], [r[0] for r in conn.execute('SELECT status FROM tasks ORDER BY id')])
+            self.assertEqual(['archived', 'blocked'], [r[0] for r in conn.execute('SELECT status FROM tasks ORDER BY id')])
 
     def test_worker_uses_only_fresh_readings_from_selected_board(self):
         from budget_guard.hooks import Guard
@@ -455,6 +456,35 @@ class BoardTests(unittest.TestCase):
             self.assertNotIn('assignee', create())
         core.refresh_account_usage_async.assert_not_called()
 
+    def test_tick_and_cold_worker_use_the_same_credit_policy(self):
+        from budget_guard.hooks import Guard
+        from budget_guard.kanban import Board
+        from budget_guard.usage import Usage
+
+        now = datetime.now(UTC)
+        window = Window('Weekly', 'account', 100, None, 'exhausted', False)
+        credit = {'has_credits': True, 'unlimited': False, 'overage_limit_reached': False, 'balance': '5010'}
+        readings = {'codex': Reading('exhausted', 'openai-codex', now, windows=(window,), credits=credit),
+                    'local': Reading('ok')}
+        native = SimpleNamespace(kanban_db_path=lambda board: self.path)
+        cold = Mock(side_effect=AssertionError('expected persisted board readings'))
+        with (self.connect(None) as conn,
+              patch.dict('sys.modules', {'hermes_cli': SimpleNamespace(kanban_db=native)})):
+            conn.execute("INSERT INTO tasks(title, status, assignee) VALUES ('Build', 'ready', 'builder-a')")
+            conn.commit()
+            board = Board(FixtureBoard(), conn, 'test')
+            for mode, expected in (('use', 'builder-a'), ('reserve', 'local-a')):
+                config = load((self.config.values | {'credits_mode': {'codex': mode}}).get)
+                board.apply(config, readings, now)
+                hook = Guard(config, Usage(config, cache=cold)).pre_tool_call
+                result = hook(tool_name='kanban_create', args={'assignee': 'builder-a'})
+                chosen = 'builder-a' if result is None else result['args']['assignee']
+                self.assertEqual(expected, chosen)
+                self.assertEqual(expected, conn.execute('SELECT assignee FROM tasks WHERE id = 1').fetchone()[0])
+            self.assertEqual(['archived', 'blocked'], [row[0] for row in conn.execute(
+                'SELECT status FROM tasks WHERE id > 1 ORDER BY id')])
+        cold.assert_not_called()
+
     def test_older_tick_cannot_replace_current_board_evaluation(self):
         from budget_guard.kanban import Board
 
@@ -481,5 +511,11 @@ class BoardTests(unittest.TestCase):
                 conn.execute('BEGIN EXCLUSIVE')
                 self.assertEqual({}, read_board_readings('test', self.config, now))
             self.assertEqual('critical', read_board_readings('test', self.config, now)['codex'].state)
+            with conn:
+                legacy = json.dumps({'codex': ['critical', 'openai-codex', None, []]})
+                conn.execute('UPDATE budget_guard_readings SET payload = ?', (legacy,))
+            reading = read_board_readings('test', self.config, now)['codex']
+            self.assertEqual('critical', reading.state)
+            self.assertIsNone(reading.credits)
             other_provider = load({'providers': {'codex': 'other'}}.get)
             self.assertEqual({}, read_board_readings('test', other_provider, now))

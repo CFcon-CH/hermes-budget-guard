@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 from .config import LEVELS, model_key, number, slug
+from .credits import read_credits
 
 LABELS = {name.lower(): name for name in ('Session', 'Weekly', 'Current session', 'Current week', 'Week')}
 
@@ -54,6 +55,7 @@ class Reading:
     windows: tuple[Window, ...] = ()
     warnings: tuple[str, ...] = ()
     cache_gap: bool = False
+    credits: dict | None = None
 
     def relevant(self, model=''):
         return tuple(w for w in self.windows if w.scope == 'account' or (model and w.model == model))
@@ -158,4 +160,6 @@ def evaluate_snapshot(runtime, provider, snapshot, stale, config, now, history=N
     if stale or not snapshot.available:
         warning = 'Stale usage snapshot.' if stale else 'Usage snapshot unavailable.'
         return Reading('unknown', provider, utc(snapshot.fetched_at), stale, warnings=(warning,), cache_gap=True)
-    return _known_reading(provider, snapshot, config, now, {} if history is None else history)
+    reading = _known_reading(provider, snapshot, config, now, {} if history is None else history)
+    credits, warnings = read_credits(runtime, snapshot.raw)
+    return replace(reading, credits=credits, warnings=reading.warnings + warnings)

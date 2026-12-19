@@ -13,6 +13,8 @@ config_schema:
   thresholds: {type: dict, default: {watch: 60, warn: 75, critical: 90, exhausted: 100}, description: Consumed percent thresholds.}
   window_lengths: {type: dict, default: {session: 18000, current session: 18000, weekly: 604800, current week: 604800, week: 604800}, description: Forecast window lengths in seconds.}
   forecast_mode: {type: string, default: warn, description: Warn about projections or raise the reported severity by one level.}
+  credits_mode: {type: dict, default: {codex: 'never', claude: 'never', local: 'never'}, description: Credit policy by runtime; only Codex supports routing on credits.}
+  credits_reserve: {type: number, default: 5000, description: Finite Codex balances must exceed this nonnegative reserve.}
   review_patterns:
     type: list
     default: ['^\s*review\b', '^\s*zweitmeinung\b', '^\s*second opinion\b']
