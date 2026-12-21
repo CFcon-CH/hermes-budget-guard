@@ -189,6 +189,10 @@ def kanban_probe():
     assert status['runtimes']['claude']['credits'] is None, status
     assert status['runtimes']['claude']['state'] == 'watch', status
     assert status['runtimes']['claude']['profiles']['advisor-a'] == 'critical', status
+    # Per-profile model and reset, as review-route consumers read them.
+    assert status['runtimes']['claude']['profile_details']['advisor-a'] == {'model': 'fable', 'resets_at': None}, status
+    codex_reset = status['runtimes']['codex']['windows'][0]['reset_at']
+    assert status['runtimes']['codex']['profile_details']['builder-a'] == {'model': None, 'resets_at': codex_reset}, status
     assert status['runtimes']['local']['state'] == 'ok', status
 
     args = {'title': 'Fixture create', 'body': 'Probe', 'assignee': 'builder-a', 'board': BOARD}

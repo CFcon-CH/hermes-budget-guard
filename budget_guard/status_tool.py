@@ -5,8 +5,9 @@ import logging
 from dataclasses import asdict
 from datetime import UTC, datetime
 
+from .config import model_key
 from .errors import is_host_shutdown
-from .routing import display_state
+from .routing import LIMITED, display_state
 from .states import forecast_warnings
 
 LOG = logging.getLogger(__name__)
@@ -16,6 +17,15 @@ SCHEMA = {'name': 'budget_status', 'description': 'Read current runtime budget s
 
 def _iso(value):
     return value.isoformat() if value is not None else None
+
+
+def _profile_detail(reading, model):
+    # The profile's effective model and when the windows that limit it reset:
+    # the latest reset of its relevant critical or exhausted windows, or null
+    # when none limits it or one of their resets is unknown.
+    resets = [w.reset_at for w in reading.windows if w.state in LIMITED]
+    known = resets and None not in resets
+    return {'model': model_key(model) or None, 'resets_at': _iso(max(resets)) if known else None}
 
 
 def _reading_payload(reading, state, profiles):
@@ -30,10 +40,14 @@ def status_json(usage, now):
     try:
         runtimes = {}
         for runtime, reading in usage.evaluate(now).items():
-            profiles = {p: display_state(runtime, reading.for_model(config['profile_models'].get(p)), config)
-                        for p, r in config['profiles'].items() if r == runtime}
+            profiles, details = {}, {}
+            for profile in (p for p, r in config['profiles'].items() if r == runtime):
+                model = config['profile_models'].get(profile)
+                relevant = reading.for_model(model)
+                profiles[profile] = display_state(runtime, relevant, config)
+                details[profile] = _profile_detail(relevant, model)
             account_state = display_state(runtime, reading.for_model(None), config)
-            runtimes[runtime] = _reading_payload(reading, account_state, profiles)
+            runtimes[runtime] = _reading_payload(reading, account_state, profiles) | {'profile_details': details}
         return json.dumps({'evaluated_at': _iso(now), 'runtimes': runtimes, 'warnings': config.warnings})
     except (Exception, SystemExit) as error:
         if is_host_shutdown(error):

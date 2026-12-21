@@ -29,10 +29,38 @@ class CoreTests(unittest.TestCase):
         claude = result['runtimes']['claude']
         self.assertEqual('ok', claude['state'])
         self.assertEqual({'builder-a': 'ok', 'builder-b': 'critical'}, claude['profiles'], claude)
+        # A limiting window without a known reset leaves the profile's reset unknown.
+        self.assertEqual({'builder-a': {'model': None, 'resets_at': None},
+                          'builder-b': {'model': 'fable', 'resets_at': None}}, claude['profile_details'])
         self.assertEqual('model', claude['windows'][1]['scope'])
         self.assertEqual('ok', result['runtimes']['local']['state'])
         self.assertNotIn('private', json.dumps(result))
         core.refresh_account_usage_async.assert_not_called()
+
+    def test_profile_reset_is_the_latest_limiting_relevant_window(self):
+        from budget_guard.config import load
+        from budget_guard.status_tool import status_json
+        from budget_guard.usage import Usage
+
+        now = datetime(2026, 12, 21, 12, tzinfo=UTC)
+        session, week, fable = (now + timedelta(hours=h) for h in (3, 26, 50))
+        config = load(dict(profiles={'builder-a': 'claude', 'builder-b': 'claude'},
+                           providers={'claude': 'example-provider'}, profile_models={'builder-b': ' Fable '}).get)
+        snapshot = NS(available=True, fetched_at=now, source='claude_code_get_usage',
+                      raw={'limits': [{'kind': 'weekly_scoped', 'scope': {'model': 'Fable'}}]},
+                      windows=[NS(label='Current session', used_percent=100, scope='account', reset_at=session),
+                               NS(label='Current week', used_percent=95, scope='account', reset_at=week),
+                               NS(label='Fable week', used_percent=100, scope='account', reset_at=fable)])
+        core = Mock()
+        core.cached_account_usage.return_value = snapshot
+        core.snapshot_is_stale.return_value = False
+        details = json.loads(status_json(Usage(config, cache=lambda: core), now))['runtimes']['claude']['profile_details']
+        self.assertEqual({'builder-a': {'model': None, 'resets_at': week.isoformat()},
+                          'builder-b': {'model': 'fable', 'resets_at': fable.isoformat()}}, details)
+        # Windows below critical do not hold the profile, so they set no reset.
+        snapshot.windows = [NS(label='Current session', used_percent=10, scope='account', reset_at=session)]
+        details = json.loads(status_json(Usage(config, cache=lambda: core), now))['runtimes']['claude']['profile_details']
+        self.assertIsNone(details['builder-a']['resets_at'])
 
     def test_thresholds_forecast_and_hysteresis(self):
         from budget_guard.config import load
